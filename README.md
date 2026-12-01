@@ -6,8 +6,7 @@
   - `@cf/openai/whisper-large-v3-turbo`：預設，切成 2 分鐘一段辨識，沒有說話者
   - `@cf/deepgram/nova-3`：標註說話者（測試中）。說話者編號只在同一次請求內一致，所以整場錄音一次送（上限約 95 MB）
 - **直接錄音**：瀏覽器麥克風，每 60 秒送一段給 Whisper（邊錄邊出字）；同時用 MediaRecorder 存一份壓縮錄音，給下載與說話者標註用
-- **會議紀錄**：預設是免費做法：按「複製給 Claude 整理」，把整理指示和逐字稿貼到 claude.ai（用你的 Claude 訂閱），再把結果貼回來存檔。
-  若在 Cloudflare 設定了 `ANTHROPIC_API_KEY`，會多一個「用 API 自動產生」按鈕（`claude-opus-5-5`，按用量付費）。
+- **會議紀錄**：只用 Claude 訂閱、不用 Anthropic API。按「複製給 Claude 整理」，把整理指示和逐字稿貼到 claude.ai，再把結果貼回來存檔。
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
@@ -27,7 +26,6 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
 
    | 名稱 | 用途 |
    |---|---|
-   | `ANTHROPIC_API_KEY` | （選填）Anthropic API key；設了才會出現「用 API 自動產生」，會產生 API 費用 |
    | `APP_PASSCODE` | 網頁通行碼，自己設一組，避免陌生人用掉你的額度 |
 
 3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。
@@ -41,7 +39,6 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
 ```bash
 npm install
 npx wrangler login        # Workers AI 需要登入 Cloudflare
-echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .dev.vars
 echo 'APP_PASSCODE=test' >> .dev.vars
 npm run dev
 ```

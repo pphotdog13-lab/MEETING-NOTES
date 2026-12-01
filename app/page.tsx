@@ -10,7 +10,7 @@ import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib
 import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 
-type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "summarizing" | "done";
+type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "done";
 type InputMode = "upload" | "record";
 type Engine = "whisper" | "nova3";
 type SaveState = "none" | "saving" | "saved" | "error";
@@ -92,7 +92,6 @@ export default function Home() {
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("none");
   const [historyKey, setHistoryKey] = useState(0);
-  const [claudeApi, setClaudeApi] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
   const [manualCopyText, setManualCopyText] = useState("");
   const [pasteOpen, setPasteOpen] = useState(false);
@@ -120,21 +119,8 @@ export default function Home() {
     if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
   }, []);
 
-  // 伺服器有設定 Anthropic API key 才顯示「自動產生」按鈕；沒設定就只用免費的複製到 claude.ai。
-  useEffect(() => {
-    if (!passcode) return;
-    let cancelled = false;
-    fetch("/api/config", { headers: { "x-passcode": passcode } })
-      .then((res) => (res.ok ? (res.json() as Promise<{ claudeApi?: boolean }>) : { claudeApi: false }))
-      .then((cfg) => !cancelled && setClaudeApi(Boolean(cfg.claudeApi)))
-      .catch(() => !cancelled && setClaudeApi(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [passcode]);
-
   const busy =
-    stage === "preparing" || stage === "transcribing" || stage === "recording" || stage === "summarizing";
+    stage === "preparing" || stage === "transcribing" || stage === "recording";
 
   function setMeetingId(id: string | null) {
     idRef.current = id;
@@ -479,41 +465,7 @@ export default function Home() {
     }
   }
 
-  // ---- 產生會議紀錄 ----
-
-  async function summarize() {
-    setError("");
-    setMinutes("");
-    setStage("summarizing");
-    const abort = new AbortController();
-    abortRef.current = abort;
-    let text = "";
-    try {
-      const res = await fetch("/api/minutes", {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-passcode": passcode },
-        body: JSON.stringify({ transcript, date, notes }),
-        signal: abort.signal,
-      });
-      if (!res.ok || !res.body) throw new Error(await apiError(res));
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        text += value;
-        setMinutes(text);
-      }
-      setStage("done");
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") setError((err as Error).message);
-      setStage("transcribed");
-      text = "";
-    } finally {
-      abortRef.current = null;
-    }
-
-    if (text && !text.includes("⚠️ 產生失敗")) await saveMinutes(text);
-  }
+  // ---- 會議紀錄 ----
 
   /** 存會議紀錄；標題還是預設檔名時，改用紀錄裡的 "# 標題"。 */
   async function saveMinutes(text: string) {
@@ -523,7 +475,7 @@ export default function Home() {
     await saveNow({ minutes: text, title: newTitle, transcript, notes, meeting_date: date });
   }
 
-  // ---- 免費做法：複製到 claude.ai，再把結果貼回來 ----
+  // ---- 用 Claude 訂閱整理：複製到 claude.ai，再把結果貼回來 ----
 
   async function copyForClaude() {
     const text = buildClipboardPrompt({ transcript, date, notes });
@@ -787,16 +739,6 @@ export default function Home() {
                   🗣 標註說話者
                 </button>
               )}
-              {claudeApi && (
-                <button
-                  onClick={summarize}
-                  disabled={!transcript.trim() || !passcode || busy}
-                  className="rounded-md border border-border px-4 py-2 disabled:opacity-40"
-                  title="用 Anthropic API 自動產生（會產生 API 費用）"
-                >
-                  {minutes ? "用 API 重新產生" : "用 API 自動產生"}
-                </button>
-              )}
               {busy && stage !== "recording" && (
                 <button onClick={() => abortRef.current?.abort()} className="rounded-md border border-border px-4 py-2">
                   停止
@@ -827,7 +769,6 @@ export default function Home() {
                 </div>
               </div>
             )}
-            {stage === "summarizing" && <p className="text-sm text-muted">Claude 正在整理會議紀錄…</p>}
             {livePending > 0 && (
               <p className="text-sm text-muted">語音辨識中…（還有 {livePending} 段在處理）</p>
             )}
