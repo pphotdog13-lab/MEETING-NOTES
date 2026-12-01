@@ -4,6 +4,7 @@
 
 - **語音轉文字**：Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo`（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
 - **會議紀錄**：Anthropic Claude（`claude-opus-5-5`）
+- **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
 ## 錄音筆檔案格式
@@ -26,6 +27,8 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
    | `APP_PASSCODE` | 網頁通行碼，自己設一組，避免陌生人用掉你的額度 |
 
 3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。
+4. D1 資料庫也不用手動建：`wrangler.jsonc` 的 `d1_databases` 沒寫 `database_id`，第一次部署時 wrangler 會自動建立名為 `meeting-notes` 的資料庫；資料表由程式第一次使用時自動建立。
+   如果部署時出現 D1 相關錯誤，改成在後台 **Storage & Databases → D1** 手動建立 `meeting-notes`，把 Database ID 填進 `wrangler.jsonc` 的 `database_id`。
 
 `wrangler.jsonc` 裡的 `"keep_vars": true` 不要拿掉，否則每次部署都會清掉後台設定的密鑰。
 

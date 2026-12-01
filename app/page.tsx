@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import HistoryPanel from "@/components/HistoryPanel";
 import { formatTimestamp, prepareAudio } from "@/lib/audio-prep";
+import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
 
 type Stage = "idle" | "preparing" | "transcribing" | "transcribed" | "summarizing" | "done";
+type SaveState = "none" | "saving" | "saved" | "error";
 
 interface Segment {
   start: number;
@@ -14,6 +17,7 @@ interface Segment {
 }
 
 const PASSCODE_KEY = "meeting-notes:passcode";
+const AUTOSAVE_MS = 1200;
 
 function readStored(key: string): string {
   try {
@@ -43,6 +47,12 @@ function dateFromFileName(name: string): string | null {
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
 
+/** 會議紀錄第一行的 "# 標題"。 */
+function titleFromMinutes(md: string): string | null {
+  const m = md.match(/^#\s+(.+)$/m);
+  return m ? m[1].trim() : null;
+}
+
 function download(filename: string, text: string, type = "text/markdown") {
   const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
   const a = document.createElement("a");
@@ -52,16 +62,14 @@ function download(filename: string, text: string, type = "text/markdown") {
   URL.revokeObjectURL(url);
 }
 
-async function apiError(res: Response): Promise<string> {
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
-  return data?.error ?? `HTTP ${res.status}`;
-}
-
 export default function Home() {
   const [passcode, setPasscode] = useState("");
   const [language, setLanguage] = useState("zh");
   const [file, setFile] = useState<File | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [duration, setDuration] = useState(0);
   const [date, setDate] = useState(todayString);
+  const [title, setTitle] = useState("");
   const [notes, setNotes] = useState("");
   const [stage, setStage] = useState<Stage>("idle");
   const [progress, setProgress] = useState({ done: 0, total: 0, seconds: 0 });
@@ -69,8 +77,13 @@ export default function Home() {
   const [minutes, setMinutes] = useState("");
   const [error, setError] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [currentId, setCurrentId] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<SaveState>("none");
+  const [historyKey, setHistoryKey] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pendingSave = useRef<MeetingInput>({});
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const stored = readStored(PASSCODE_KEY);
@@ -80,16 +93,123 @@ export default function Home() {
 
   const busy = stage === "preparing" || stage === "transcribing" || stage === "summarizing";
 
-  const pickFile = useCallback((f: File | undefined) => {
-    if (!f) return;
-    setFile(f);
+  // ---- 儲存 ----
+
+  const flushSave = useCallback(
+    async (id: string) => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      const fields = pendingSave.current;
+      pendingSave.current = {};
+      if (Object.keys(fields).length === 0) return;
+      setSaveState("saving");
+      try {
+        await meetingsApi.update(passcode, id, fields);
+        setSaveState("saved");
+        setHistoryKey((k) => k + 1);
+      } catch {
+        pendingSave.current = { ...fields, ...pendingSave.current };
+        setSaveState("error");
+      }
+    },
+    [passcode],
+  );
+
+  /** 使用者編輯欄位時呼叫：已經存過的會議會在停手一下後自動存檔。 */
+  function scheduleSave(fields: MeetingInput) {
+    if (!currentId) return;
+    pendingSave.current = { ...pendingSave.current, ...fields };
+    setSaveState("saving");
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    const id = currentId;
+    saveTimer.current = setTimeout(() => void flushSave(id), AUTOSAVE_MS);
+  }
+
+  /** 第一次存（新增）或整筆更新。 */
+  async function saveNow(fields: MeetingInput): Promise<string | null> {
+    setSaveState("saving");
+    try {
+      let id = currentId;
+      if (id) {
+        if (saveTimer.current) clearTimeout(saveTimer.current);
+        const merged = { ...pendingSave.current, ...fields };
+        pendingSave.current = {};
+        await meetingsApi.update(passcode, id, merged);
+      } else {
+        const created = await meetingsApi.create(passcode, fields);
+        id = created.id;
+        setCurrentId(id);
+      }
+      setSaveState("saved");
+      setHistoryKey((k) => k + 1);
+      return id;
+    } catch (err) {
+      setSaveState("error");
+      setError(`存檔失敗：${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  // ---- 切換會議 ----
+
+  function resetMeeting() {
+    if (currentId && Object.keys(pendingSave.current).length > 0) void flushSave(currentId);
+    abortRef.current?.abort();
+    setFile(null);
+    setFileName("");
+    setDuration(0);
+    setDate(todayString());
+    setTitle("");
+    setNotes("");
     setTranscript("");
     setMinutes("");
     setError("");
     setStage("idle");
-    const d = dateFromFileName(f.name);
-    if (d) setDate(d);
-  }, []);
+    setCurrentId(null);
+    setSaveState("none");
+    if (inputRef.current) inputRef.current.value = "";
+  }
+
+  async function openMeeting(id: string) {
+    if (busy || id === currentId) return;
+    if (currentId && Object.keys(pendingSave.current).length > 0) await flushSave(currentId);
+    try {
+      const m: Meeting = await meetingsApi.get(passcode, id);
+      setFile(null);
+      if (inputRef.current) inputRef.current.value = "";
+      setCurrentId(m.id);
+      setFileName(m.file_name);
+      setDuration(m.duration_seconds);
+      setDate(m.meeting_date || todayString());
+      setTitle(m.title);
+      setNotes(m.notes);
+      setLanguage(m.language || "zh");
+      setTranscript(m.transcript);
+      setMinutes(m.minutes);
+      setError("");
+      setStage(m.minutes ? "done" : m.transcript ? "transcribed" : "idle");
+      setSaveState("saved");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  const pickFile = useCallback(
+    (f: File | undefined) => {
+      if (!f) return;
+      resetMeeting();
+      setFile(f);
+      setFileName(f.name);
+      setTitle(f.name.replace(/\.[^.]+$/, ""));
+      const d = dateFromFileName(f.name);
+      if (d) setDate(d);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- resetMeeting 每次 render 都是新的，但行為不依賴 props
+    [currentId],
+  );
+
+  // ---- 轉逐字稿 ----
 
   async function transcribe() {
     if (!file) return;
@@ -99,10 +219,13 @@ export default function Home() {
     const abort = new AbortController();
     abortRef.current = abort;
     const lines: string[] = [];
+    let total = 0;
     try {
       setStage("preparing");
       const prepared = await prepareAudio(file);
-      setProgress({ done: 0, total: prepared.chunkCount, seconds: prepared.durationSeconds });
+      total = prepared.durationSeconds;
+      setDuration(total);
+      setProgress({ done: 0, total: prepared.chunkCount, seconds: total });
       setStage("transcribing");
 
       let context = "";
@@ -137,7 +260,23 @@ export default function Home() {
     } finally {
       abortRef.current = null;
     }
+
+    // 有內容就存進歷史紀錄（中途停止的也存，免得白跑）。
+    if (lines.length > 0) {
+      await saveNow({
+        title: title || file.name.replace(/\.[^.]+$/, ""),
+        meeting_date: date,
+        file_name: file.name,
+        duration_seconds: total,
+        language,
+        notes,
+        transcript: lines.join("\n"),
+        minutes: "",
+      });
+    }
   }
+
+  // ---- 產生會議紀錄 ----
 
   async function summarize() {
     setError("");
@@ -145,6 +284,7 @@ export default function Home() {
     setStage("summarizing");
     const abort = new AbortController();
     abortRef.current = abort;
+    let text = "";
     try {
       const res = await fetch("/api/minutes", {
         method: "POST",
@@ -154,7 +294,6 @@ export default function Home() {
       });
       if (!res.ok || !res.body) throw new Error(await apiError(res));
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let text = "";
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -165,195 +304,266 @@ export default function Home() {
     } catch (err) {
       if ((err as Error).name !== "AbortError") setError((err as Error).message);
       setStage("transcribed");
+      text = "";
     } finally {
       abortRef.current = null;
     }
+
+    if (text && !text.includes("⚠️ 產生失敗")) {
+      const defaultTitle = fileName.replace(/\.[^.]+$/, "");
+      const newTitle = !title || title === defaultTitle ? (titleFromMinutes(text) ?? title) : title;
+      setTitle(newTitle);
+      await saveNow({ minutes: text, title: newTitle, transcript, notes, meeting_date: date });
+    }
   }
 
-  const baseName = file ? file.name.replace(/\.[^.]+$/, "") : "meeting";
+  const baseName = (title || fileName.replace(/\.[^.]+$/, "") || "meeting").replace(/[\\/:*?"<>|]/g, "_");
+
+  const saveLabel: Record<SaveState, string> = {
+    none: "",
+    saving: "儲存中…",
+    saved: "已儲存到歷史紀錄",
+    error: "儲存失敗，會在下次修改時重試",
+  };
 
   return (
-    <main className="mx-auto max-w-3xl px-4 py-8 sm:py-12">
+    <main className="mx-auto max-w-6xl px-4 py-8 sm:py-12">
       <header className="mb-8">
         <h1 className="text-2xl font-bold">會議紀錄</h1>
         <p className="mt-1 text-sm text-muted">上傳錄音筆的錄音檔 → 轉成逐字稿 → 自動整理成會議紀錄</p>
       </header>
 
-      <section className="space-y-4 rounded-xl border border-border bg-surface p-5">
-        <div className="grid gap-4 sm:grid-cols-3">
-          <label className="block text-sm">
-            <span className="mb-1 block text-muted">通行碼</span>
-            <input
-              type="password"
-              value={passcode}
-              onChange={(e) => {
-                setPasscode(e.target.value);
-                writeStored(PASSCODE_KEY, e.target.value);
-              }}
-              className="w-full rounded-md border border-border bg-background px-3 py-2"
-              autoComplete="current-password"
+      <div className="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
+        <aside className="order-2 lg:order-1">
+          <div className="lg:sticky lg:top-6">
+            <HistoryPanel
+              passcode={passcode}
+              currentId={currentId}
+              refreshKey={historyKey}
+              onOpen={openMeeting}
+              onDeleted={(id) => id === currentId && resetMeeting()}
+              onNew={resetMeeting}
             />
-          </label>
-          <label className="block text-sm">
-            <span className="mb-1 block text-muted">會議語言</span>
-            <select
-              value={language}
-              onChange={(e) => setLanguage(e.target.value)}
-              className="w-full rounded-md border border-border bg-background px-3 py-2"
-            >
-              <option value="zh">中文（可中英夾雜）</option>
-              <option value="en">英文</option>
-              <option value="auto">自動偵測</option>
-            </select>
-          </label>
-          <label className="block text-sm">
-            <span className="mb-1 block text-muted">會議日期</span>
-            <input
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              className="w-full rounded-md border border-border bg-background px-3 py-2"
-            />
-          </label>
-        </div>
+          </div>
+        </aside>
 
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => inputRef.current?.click()}
-          onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && inputRef.current?.click()}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            pickFile(e.dataTransfer.files[0]);
-          }}
-          className={`cursor-pointer rounded-lg border-2 border-dashed px-4 py-8 text-center transition ${
-            dragOver ? "border-accent bg-background" : "border-border"
-          }`}
-        >
-          <input
-            ref={inputRef}
-            type="file"
-            accept=".opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,audio/*"
-            className="hidden"
-            onChange={(e) => pickFile(e.target.files?.[0])}
-          />
-          {file ? (
-            <p>
-              <span className="font-medium break-all">{file.name}</span>
-              <span className="ml-2 text-sm text-muted">
-                {file.size < 1024 * 1024
-                  ? `${Math.ceil(file.size / 1024)} KB`
-                  : `${(file.size / 1024 / 1024).toFixed(1)} MB`}
-              </span>
-            </p>
-          ) : (
-            <p className="text-muted">把錄音檔拖到這裡，或點一下選擇檔案（錄音筆 D 槽的 .opus 也可以）</p>
-          )}
-        </div>
+        <div className="order-1 min-w-0 lg:order-2">
+          <section className="space-y-4 rounded-xl border border-border bg-surface p-5">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <label className="block text-sm">
+                <span className="mb-1 block text-muted">通行碼</span>
+                <input
+                  type="password"
+                  value={passcode}
+                  onChange={(e) => {
+                    setPasscode(e.target.value);
+                    writeStored(PASSCODE_KEY, e.target.value);
+                  }}
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                  autoComplete="current-password"
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1 block text-muted">會議語言</span>
+                <select
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                >
+                  <option value="zh">中文（可中英夾雜）</option>
+                  <option value="en">英文</option>
+                  <option value="auto">自動偵測</option>
+                </select>
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1 block text-muted">會議日期</span>
+                <input
+                  type="date"
+                  value={date}
+                  onChange={(e) => {
+                    setDate(e.target.value);
+                    scheduleSave({ meeting_date: e.target.value });
+                  }}
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                />
+              </label>
+            </div>
 
-        <label className="block text-sm">
-          <span className="mb-1 block text-muted">補充說明（選填：與會者、會議背景，可讓紀錄更準確）</span>
-          <input
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="例如：與會者 Amy、Ben；Q1 行銷預算檢討"
-            className="w-full rounded-md border border-border bg-background px-3 py-2"
-          />
-        </label>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            onClick={transcribe}
-            disabled={!file || !passcode || busy}
-            className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
-          >
-            1. 轉成逐字稿
-          </button>
-          <button
-            onClick={summarize}
-            disabled={!transcript.trim() || !passcode || busy}
-            className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
-          >
-            2. 產生會議紀錄
-          </button>
-          {busy && (
-            <button onClick={() => abortRef.current?.abort()} className="rounded-md border border-border px-4 py-2">
-              停止
-            </button>
-          )}
-        </div>
-
-        {stage === "preparing" && <p className="text-sm text-muted">正在讀取與轉換音檔…</p>}
-        {stage === "transcribing" && (
-          <div className="text-sm text-muted">
-            <p>
-              語音辨識中：第 {Math.min(progress.done + 1, progress.total)} / {progress.total} 段（總長{" "}
-              {formatTimestamp(progress.seconds)}）
-            </p>
-            <div className="mt-2 h-2 overflow-hidden rounded bg-background">
+            {currentId && !file ? (
+              <div className="rounded-lg border border-border px-4 py-3 text-sm">
+                <span className="text-muted">從歷史紀錄開啟：</span>
+                <span className="font-medium break-all">{fileName || "（沒有原始檔名）"}</span>
+                {duration > 0 && <span className="ml-2 text-muted">{formatTimestamp(duration)}</span>}
+                <span className="mt-1 block text-xs text-muted">
+                  錄音檔本身沒有存起來；要重新辨識的話，按左邊「＋ 新會議」再上傳一次。
+                </span>
+              </div>
+            ) : (
               <div
-                className="h-full bg-accent transition-all"
-                style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }}
+                role="button"
+                tabIndex={0}
+                onClick={() => !busy && inputRef.current?.click()}
+                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && !busy && inputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (!busy) pickFile(e.dataTransfer.files[0]);
+                }}
+                className={`cursor-pointer rounded-lg border-2 border-dashed px-4 py-8 text-center transition ${
+                  dragOver ? "border-accent bg-background" : "border-border"
+                }`}
+              >
+                <input
+                  ref={inputRef}
+                  type="file"
+                  accept=".opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,audio/*"
+                  className="hidden"
+                  onChange={(e) => pickFile(e.target.files?.[0])}
+                />
+                {file ? (
+                  <p>
+                    <span className="font-medium break-all">{file.name}</span>
+                    <span className="ml-2 text-sm text-muted">
+                      {file.size < 1024 * 1024
+                        ? `${Math.ceil(file.size / 1024)} KB`
+                        : `${(file.size / 1024 / 1024).toFixed(1)} MB`}
+                    </span>
+                  </p>
+                ) : (
+                  <p className="text-muted">把錄音檔拖到這裡，或點一下選擇檔案（錄音筆 D 槽的 .opus 也可以）</p>
+                )}
+              </div>
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block text-sm">
+                <span className="mb-1 block text-muted">會議名稱</span>
+                <input
+                  value={title}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    scheduleSave({ title: e.target.value });
+                  }}
+                  placeholder="產生會議紀錄後會自動命名"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1 block text-muted">補充說明（選填：與會者、會議背景）</span>
+                <input
+                  value={notes}
+                  onChange={(e) => {
+                    setNotes(e.target.value);
+                    scheduleSave({ notes: e.target.value });
+                  }}
+                  placeholder="例如：與會者 Amy、Ben；Q1 行銷預算檢討"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={transcribe}
+                disabled={!file || !passcode || busy}
+                className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
+              >
+                1. 轉成逐字稿
+              </button>
+              <button
+                onClick={summarize}
+                disabled={!transcript.trim() || !passcode || busy}
+                className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
+              >
+                {minutes ? "2. 重新產生會議紀錄" : "2. 產生會議紀錄"}
+              </button>
+              {busy && (
+                <button onClick={() => abortRef.current?.abort()} className="rounded-md border border-border px-4 py-2">
+                  停止
+                </button>
+              )}
+              {saveState !== "none" && (
+                <span className={`text-xs ${saveState === "error" ? "text-danger" : "text-muted"}`}>
+                  {saveLabel[saveState]}
+                </span>
+              )}
+            </div>
+
+            {stage === "preparing" && <p className="text-sm text-muted">正在讀取與轉換音檔…</p>}
+            {stage === "transcribing" && (
+              <div className="text-sm text-muted">
+                <p>
+                  語音辨識中：第 {Math.min(progress.done + 1, progress.total)} / {progress.total} 段（總長{" "}
+                  {formatTimestamp(progress.seconds)}）
+                </p>
+                <div className="mt-2 h-2 overflow-hidden rounded bg-background">
+                  <div
+                    className="h-full bg-accent transition-all"
+                    style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {stage === "summarizing" && <p className="text-sm text-muted">Claude 正在整理會議紀錄…</p>}
+            {error && <p className="text-sm text-danger">{error}</p>}
+          </section>
+
+          {transcript && (
+            <section className="mt-6 rounded-xl border border-border bg-surface p-5">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="font-semibold">逐字稿</h2>
+                <button
+                  onClick={() => download(`${baseName}-逐字稿.txt`, transcript, "text/plain")}
+                  className="rounded-md border border-border px-3 py-1 text-sm"
+                >
+                  下載
+                </button>
+              </div>
+              <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再按「產生會議紀錄」。</p>
+              <textarea
+                value={transcript}
+                onChange={(e) => {
+                  setTranscript(e.target.value);
+                  scheduleSave({ transcript: e.target.value });
+                }}
+                readOnly={stage === "transcribing"}
+                rows={12}
+                className="w-full rounded-md border border-border bg-background p-3 font-mono text-sm leading-relaxed"
               />
-            </div>
-          </div>
-        )}
-        {stage === "summarizing" && <p className="text-sm text-muted">Claude 正在整理會議紀錄…</p>}
-        {error && <p className="text-sm text-danger">{error}</p>}
-      </section>
+            </section>
+          )}
 
-      {transcript && (
-        <section className="mt-6 rounded-xl border border-border bg-surface p-5">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h2 className="font-semibold">逐字稿</h2>
-            <button
-              onClick={() => download(`${baseName}-逐字稿.txt`, transcript, "text/plain")}
-              className="rounded-md border border-border px-3 py-1 text-sm"
-            >
-              下載
-            </button>
-          </div>
-          <p className="mb-2 text-xs text-muted">可以直接修改錯字，再按「產生會議紀錄」。</p>
-          <textarea
-            value={transcript}
-            onChange={(e) => setTranscript(e.target.value)}
-            readOnly={stage === "transcribing"}
-            rows={12}
-            className="w-full rounded-md border border-border bg-background p-3 font-mono text-sm leading-relaxed"
-          />
-        </section>
-      )}
-
-      {minutes && (
-        <section className="mt-6 rounded-xl border border-border bg-surface p-5">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h2 className="font-semibold">會議紀錄</h2>
-            <div className="flex gap-2">
-              <button
-                onClick={() => navigator.clipboard.writeText(minutes)}
-                className="rounded-md border border-border px-3 py-1 text-sm"
-              >
-                複製
-              </button>
-              <button
-                onClick={() => download(`${baseName}-會議紀錄.md`, minutes)}
-                className="rounded-md border border-border px-3 py-1 text-sm"
-              >
-                下載 .md
-              </button>
-            </div>
-          </div>
-          <article className="minutes">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
-          </article>
-        </section>
-      )}
+          {minutes && (
+            <section className="mt-6 rounded-xl border border-border bg-surface p-5">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="font-semibold">會議紀錄</h2>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => navigator.clipboard.writeText(minutes)}
+                    className="rounded-md border border-border px-3 py-1 text-sm"
+                  >
+                    複製
+                  </button>
+                  <button
+                    onClick={() => download(`${baseName}-會議紀錄.md`, minutes)}
+                    className="rounded-md border border-border px-3 py-1 text-sm"
+                  >
+                    下載 .md
+                  </button>
+                </div>
+              </div>
+              <article className="minutes">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
+              </article>
+            </section>
+          )}
+        </div>
+      </div>
     </main>
   );
 }

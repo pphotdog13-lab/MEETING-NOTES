@@ -1,0 +1,40 @@
+// 前端呼叫 /api/* 的小工具：統一帶通行碼、統一處理錯誤訊息。
+
+import type { Meeting, MeetingInput, MeetingSummary } from "./db";
+
+export type { Meeting, MeetingInput, MeetingSummary };
+
+export async function apiError(res: Response): Promise<string> {
+  const data = (await res.json().catch(() => null)) as { error?: string } | null;
+  return data?.error ?? `HTTP ${res.status}`;
+}
+
+async function call<T>(passcode: string, path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("x-passcode", passcode);
+  if (init.body && typeof init.body === "string") headers.set("content-type", "application/json");
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) throw new Error(await apiError(res));
+  return (await res.json()) as T;
+}
+
+export const meetingsApi = {
+  list: (passcode: string, q = "") =>
+    call<{ meetings: MeetingSummary[] }>(passcode, `/api/meetings?q=${encodeURIComponent(q)}`).then(
+      (r) => r.meetings,
+    ),
+  get: (passcode: string, id: string) =>
+    call<{ meeting: Meeting }>(passcode, `/api/meetings/${id}`).then((r) => r.meeting),
+  create: (passcode: string, input: MeetingInput) =>
+    call<{ meeting: Meeting }>(passcode, "/api/meetings", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }).then((r) => r.meeting),
+  update: (passcode: string, id: string, input: MeetingInput) =>
+    call<{ meeting: Meeting }>(passcode, `/api/meetings/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }).then((r) => r.meeting),
+  remove: (passcode: string, id: string) =>
+    call<{ ok: true }>(passcode, `/api/meetings/${id}`, { method: "DELETE" }),
+};
