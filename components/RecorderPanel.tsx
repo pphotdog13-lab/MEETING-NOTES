@@ -11,7 +11,8 @@ interface Props {
   /** 每 60 秒（與停止時）交出一段 16 kHz 音訊。 */
   onChunk: (pcm: Float32Array, startSeconds: number, index: number) => void;
   onStart: () => void;
-  onStop: (durationSeconds: number) => void;
+  /** recording：整場壓縮錄音（給下載與說話者標註用），瀏覽器不支援時是 null。 */
+  onStop: (durationSeconds: number, recording: Blob | null) => void;
   onError: (message: string) => void;
 }
 
@@ -19,7 +20,7 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
   const [state, setState] = useState<RecState>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
-  const [wavUrl, setWavUrl] = useState<string | null>(null);
+  const [download, setDownload] = useState<{ url: string; name: string } | null>(null);
   const recRef = useRef<MicRecorder | null>(null);
   const callbacks = useRef({ onChunk, onStop, onError });
   useEffect(() => {
@@ -41,17 +42,19 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
     return () => window.removeEventListener("beforeunload", warn);
   }, [state]);
 
-  useEffect(() => () => {
-    if (wavUrl) URL.revokeObjectURL(wavUrl);
-  }, [wavUrl]);
+  useEffect(
+    () => () => {
+      if (download) URL.revokeObjectURL(download.url);
+    },
+    [download],
+  );
 
   async function start() {
     if (!MicRecorder.isSupported()) {
       onError("這個瀏覽器不支援錄音，請改用 Safari、Chrome 或 Edge 的最新版。");
       return;
     }
-    if (wavUrl) URL.revokeObjectURL(wavUrl);
-    setWavUrl(null);
+    setDownload(null);
     setElapsed(0);
     setState("starting");
     const rec = new MicRecorder({
@@ -86,9 +89,14 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
     const duration = await rec.stop();
     setElapsed(duration);
     setLevel(0);
-    setWavUrl(URL.createObjectURL(rec.toWav()));
+    const recording = rec.getRecording();
+    if (recording) {
+      const ext = recording.type.includes("mp4") ? "m4a" : recording.type.includes("ogg") ? "ogg" : "webm";
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-");
+      setDownload({ url: URL.createObjectURL(recording), name: `錄音-${stamp}.${ext}` });
+    }
     setState("stopped");
-    callbacks.current.onStop(duration);
+    callbacks.current.onStop(duration, recording);
   }
 
   function togglePause() {
@@ -152,10 +160,10 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
           用這台裝置的麥克風錄音。手機或平板放在桌子中間收音效果最好。
         </p>
       )}
-      {state === "stopped" && wavUrl && (
+      {state === "stopped" && download && (
         <p className="mt-3 text-sm">
-          <a href={wavUrl} download={`錄音-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-")}.wav`} className="text-accent underline">
-            下載這段錄音（WAV）
+          <a href={download.url} download={download.name} className="text-accent underline">
+            下載這段錄音
           </a>
           <span className="ml-2 text-xs text-muted">錄音檔不會上傳保存，需要的話請自己下載留存。</span>
         </p>

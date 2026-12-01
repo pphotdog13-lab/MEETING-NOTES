@@ -1,7 +1,7 @@
 // 瀏覽器端：把使用者選的錄音檔切成小段，每段轉成 16 kHz 單聲道 WAV，
 // 再逐段送到 /api/transcribe。切段可以避免長會議一次塞爆記憶體或請求大小上限。
 
-import { isDeviceRawOpus, packetsDurationSeconds, splitDevicePackets } from "./device-opus";
+import { isDeviceRawOpus, packetsDurationSeconds, packetsToOggOpus, splitDevicePackets } from "./device-opus";
 
 export const TARGET_SAMPLE_RATE = 16000;
 export const CHUNK_SECONDS = 120; // 每段 2 分鐘（WAV 約 3.8 MB）
@@ -134,4 +134,31 @@ export function formatTimestamp(seconds: number): string {
   const sec = s % 60;
   const pad = (n: number) => n.toString().padStart(2, "0");
   return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+}
+
+const AUDIO_TYPES: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  webm: "audio/webm",
+  flac: "audio/flac",
+};
+
+/**
+ * 整檔送去說話者標註用的音檔。錄音筆的裸封包會先包成標準 Ogg Opus；
+ * 其他檔案原樣送，只補上正確的 Content-Type。
+ */
+export async function audioForDiarize(file: Blob, name = ""): Promise<Blob> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (isDeviceRawOpus(bytes)) {
+    const ogg = packetsToOggOpus(splitDevicePackets(bytes));
+    return new Blob([ogg.buffer as ArrayBuffer], { type: "audio/ogg" });
+  }
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  const type = file.type.startsWith("audio/") || file.type.startsWith("video/") ? file.type : AUDIO_TYPES[ext];
+  return new Blob([bytes.buffer as ArrayBuffer], { type: (type ?? "audio/mpeg").split(";")[0] });
 }

@@ -2,7 +2,10 @@
 
 把錄音筆的錄音檔轉成逐字稿，再用 Claude 整理成會議紀錄（摘要、討論重點、決議、待辦事項）。
 
-- **語音轉文字**：Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo`（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
+- **語音轉文字**：Cloudflare Workers AI（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
+  - `@cf/openai/whisper-large-v3-turbo`：預設，切成 2 分鐘一段辨識，沒有說話者
+  - `@cf/deepgram/nova-3`：標註說話者（測試中）。說話者編號只在同一次請求內一致，所以整場錄音一次送（上限約 95 MB）
+- **直接錄音**：瀏覽器麥克風，每 60 秒送一段給 Whisper（邊錄邊出字）；同時用 MediaRecorder 存一份壓縮錄音，給下載與說話者標註用
 - **會議紀錄**：預設是免費做法：按「複製給 Claude 整理」，把整理指示和逐字稿貼到 claude.ai（用你的 Claude 訂閱），再把結果貼回來存檔。
   若在 Cloudflare 設定了 `ANTHROPIC_API_KEY`，會多一個「用 API 自動產生」按鈕（`claude-opus-5-5`，按用量付費）。
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）

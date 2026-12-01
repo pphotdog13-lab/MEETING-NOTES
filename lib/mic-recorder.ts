@@ -1,7 +1,8 @@
 // 用手機／平板／電腦的麥克風直接錄音。
-// 錄音同時把聲音轉成 16 kHz 單聲道，每滿一段（預設 60 秒）就交給呼叫端去辨識，
-// 所以會議進行中就能陸續看到逐字稿。整場錄音以 16-bit 保存在記憶體（1 小時約 115 MB），
-// 錄完可以下載成 WAV。
+// 錄音同時做兩件事：
+// 1. 把聲音轉成 16 kHz 單聲道，每滿一段（預設 60 秒）就交給呼叫端去辨識（邊錄邊出逐字稿）。
+// 2. 用瀏覽器內建的 MediaRecorder 另存一份壓縮過的整場錄音（Chrome 是 webm/opus、Safari 是 mp4/aac，
+//    1 小時約 15～30 MB），錄完可以下載，也用來整檔送去做說話者標註。
 
 import { TARGET_SAMPLE_RATE } from "./audio-prep";
 
@@ -49,7 +50,9 @@ export class MicRecorder {
   private pendingLength = 0;
   private chunkIndex = 0;
   private emittedSamples = 0;
-  private stored: Int16Array[] = [];
+  private mediaRecorder: MediaRecorder | null = null;
+  private mediaChunks: Blob[] = [];
+  private recording: Blob | null = null;
 
   constructor(
     private callbacks: MicRecorderCallbacks,
@@ -98,6 +101,22 @@ export class MicRecorder {
     }
     this.ratio = this.ctx.sampleRate / TARGET_SAMPLE_RATE;
 
+    if (typeof MediaRecorder !== "undefined") {
+      try {
+        const mimeType = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm"].find((t) =>
+          MediaRecorder.isTypeSupported(t),
+        );
+        this.mediaRecorder = new MediaRecorder(this.stream, {
+          ...(mimeType ? { mimeType } : {}),
+          audioBitsPerSecond: 32000,
+        });
+        this.mediaRecorder.ondataavailable = (e) => e.data.size > 0 && this.mediaChunks.push(e.data);
+        this.mediaRecorder.start(10_000); // 每 10 秒交一次資料，避免最後一次吐出全部
+      } catch {
+        this.mediaRecorder = null; // 壓縮錄音失敗不影響逐字稿
+      }
+    }
+
     const url = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: "application/javascript" }));
     try {
       await this.ctx.audioWorklet.addModule(url);
@@ -119,16 +138,19 @@ export class MicRecorder {
 
   pause() {
     this.paused = true;
+    if (this.mediaRecorder?.state === "recording") this.mediaRecorder.pause();
   }
 
   resume() {
     this.paused = false;
+    if (this.mediaRecorder?.state === "paused") this.mediaRecorder.resume();
     if (this.ctx?.state === "suspended") void this.ctx.resume();
   }
 
   /** 停止錄音，把最後不滿一段的尾巴也送出去。回傳總秒數。 */
   async stop(): Promise<number> {
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.recording = await this.finishMediaRecorder();
     this.node?.port.close();
     this.node?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());
@@ -139,34 +161,9 @@ export class MicRecorder {
     return this.emittedSamples / TARGET_SAMPLE_RATE;
   }
 
-  /** 整場錄音（16 kHz 單聲道 WAV）。 */
-  toWav(): Blob {
-    const total = this.stored.reduce((s, c) => s + c.length, 0);
-    const buffer = new ArrayBuffer(44 + total * 2);
-    const view = new DataView(buffer);
-    const writeStr = (off: number, str: string) => {
-      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-    };
-    writeStr(0, "RIFF");
-    view.setUint32(4, 36 + total * 2, true);
-    writeStr(8, "WAVE");
-    writeStr(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, TARGET_SAMPLE_RATE, true);
-    view.setUint32(28, TARGET_SAMPLE_RATE * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, "data");
-    view.setUint32(40, total * 2, true);
-    const out = new Int16Array(buffer, 44);
-    let off = 0;
-    for (const c of this.stored) {
-      out.set(c, off);
-      off += c.length;
-    }
-    return new Blob([buffer], { type: "audio/wav" });
+  /** 整場錄音（壓縮過的 webm 或 mp4）。瀏覽器不支援 MediaRecorder 時是 null。 */
+  getRecording(): Blob | null {
+    return this.recording;
   }
 
   // ---- 內部 ----
@@ -210,16 +207,23 @@ export class MicRecorder {
     this.pending = [];
     this.pendingLength = 0;
 
-    const int16 = new Int16Array(pcm.length);
-    for (let i = 0; i < pcm.length; i++) {
-      const s = Math.max(-1, Math.min(1, pcm[i]));
-      int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    this.stored.push(int16);
-
     const start = this.emittedSamples / TARGET_SAMPLE_RATE;
     this.emittedSamples += pcm.length;
     this.callbacks.onChunk(pcm, start, this.chunkIndex++);
+  }
+
+  private finishMediaRecorder(): Promise<Blob | null> {
+    const mr = this.mediaRecorder;
+    if (!mr || mr.state === "inactive") {
+      return Promise.resolve(this.mediaChunks.length ? new Blob(this.mediaChunks, { type: mr?.mimeType }) : null);
+    }
+    return new Promise((resolve) => {
+      mr.onstop = () => {
+        const type = (mr.mimeType || this.mediaChunks[0]?.type || "audio/webm").split(";")[0];
+        resolve(this.mediaChunks.length ? new Blob(this.mediaChunks, { type }) : null);
+      };
+      mr.stop();
+    });
   }
 
   private async acquireWakeLock() {

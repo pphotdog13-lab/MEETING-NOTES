@@ -5,12 +5,14 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import HistoryPanel from "@/components/HistoryPanel";
 import RecorderPanel from "@/components/RecorderPanel";
-import { encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
+import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
+import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
 import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 
 type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "summarizing" | "done";
 type InputMode = "upload" | "record";
+type Engine = "whisper" | "nova3";
 type SaveState = "none" | "saving" | "saved" | "error";
 
 interface Segment {
@@ -20,6 +22,7 @@ interface Segment {
 }
 
 const PASSCODE_KEY = "meeting-notes:passcode";
+const ENGINE_KEY = "meeting-notes:engine";
 const AUTOSAVE_MS = 1200;
 
 function readStored(key: string): string {
@@ -98,6 +101,9 @@ export default function Home() {
   const [livePending, setLivePending] = useState(0);
   const [fromHistory, setFromHistory] = useState(false);
   const [recorderKey, setRecorderKey] = useState(0);
+  const [engine, setEngine] = useState<Engine>("whisper");
+  // 整場錄音（上傳的檔案或剛錄好的錄音），用來整檔送去標註說話者。
+  const [fullAudio, setFullAudio] = useState<Blob | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pendingSave = useRef<MeetingInput>({});
@@ -111,6 +117,7 @@ export default function Home() {
     const stored = readStored(PASSCODE_KEY);
     // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage 只能在瀏覽器端讀
     if (stored) setPasscode(stored);
+    if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
   }, []);
 
   // 伺服器有設定 Anthropic API key 才顯示「自動產生」按鈕；沒設定就只用免費的複製到 claude.ai。
@@ -209,6 +216,7 @@ export default function Home() {
     setMeetingId(null);
     setSaveState("none");
     setFromHistory(false);
+    setFullAudio(null);
     resetClaudeHandoff();
     if (inputRef.current) inputRef.current.value = "";
   }
@@ -236,6 +244,7 @@ export default function Home() {
       if (inputRef.current) inputRef.current.value = "";
       setMeetingId(m.id);
       setFromHistory(true);
+      setFullAudio(null);
       setFileName(m.file_name);
       setDuration(m.duration_seconds);
       setDate(m.meeting_date || todayString());
@@ -259,6 +268,7 @@ export default function Home() {
       if (!f) return;
       resetMeeting();
       setFile(f);
+      setFullAudio(f);
       setFileName(f.name);
       setTitle(f.name.replace(/\.[^.]+$/, ""));
       const d = dateFromFileName(f.name);
@@ -301,6 +311,10 @@ export default function Home() {
 
   async function transcribe() {
     if (!file) return;
+    if (engine === "nova3") {
+      await diarize(file, file.name);
+      return;
+    }
     setError("");
     setMinutes("");
     setTranscript("");
@@ -346,6 +360,60 @@ export default function Home() {
         minutes: "",
       });
     }
+  }
+
+  // ---- 說話者標註（Nova-3，整檔一次送） ----
+
+  async function diarize(audio: Blob, sourceName: string) {
+    setError("");
+    setMinutes("");
+    setStage("transcribing");
+    setProgress({ done: 0, total: 0, seconds: 0 });
+    const abort = new AbortController();
+    abortRef.current = abort;
+    let lines: string[] = [];
+    try {
+      const body = await audioForDiarize(audio, sourceName);
+      const res = await fetch(`/api/diarize?language=${encodeURIComponent(language)}`, {
+        method: "POST",
+        headers: { "x-passcode": passcode, "content-type": body.type },
+        body,
+        signal: abort.signal,
+      });
+      if (!res.ok) throw new Error(await apiError(res));
+      const data = (await res.json()) as {
+        segments: { start: number; end: number; speaker: number | null; text: string }[];
+      };
+      lines = data.segments.map(
+        (s) => `[${formatTimestamp(s.start)}] ${s.speaker === null ? "" : `說話者 ${s.speaker + 1}：`}${s.text}`,
+      );
+      const end = data.segments.reduce((m, s) => Math.max(m, s.end), 0);
+      if (end > duration) setDuration(end);
+      setTranscript(lines.join("\n"));
+      setStage("transcribed");
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") setError((err as Error).message);
+      setStage(transcript ? "transcribed" : "idle");
+    } finally {
+      abortRef.current = null;
+    }
+    if (lines.length > 0) {
+      await saveNow({
+        title: title || sourceName.replace(/\.[^.]+$/, ""),
+        meeting_date: date,
+        file_name: file?.name ?? fileName,
+        language,
+        notes,
+        transcript: lines.join("\n"),
+        minutes: "",
+      });
+    }
+  }
+
+  async function addSpeakers() {
+    if (!fullAudio) return;
+    if (transcript && !confirm("會用 Nova-3 重新辨識整場錄音，取代目前的逐字稿（包含你手動改過的地方）。要繼續嗎？")) return;
+    await diarize(fullAudio, file?.name ?? fileName ?? "recording");
   }
 
   // ---- 直接錄音（邊錄邊辨識） ----
@@ -396,7 +464,8 @@ export default function Home() {
     });
   }
 
-  async function onRecordStop(durationSeconds: number) {
+  async function onRecordStop(durationSeconds: number, recording: Blob | null) {
+    setFullAudio(recording);
     const L = live.current;
     L.duration = durationSeconds;
     setDuration(durationSeconds);
@@ -636,6 +705,31 @@ export default function Home() {
                     )}
                   </div>
                 )}
+                {mode === "upload" && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                    <span className="text-muted">辨識方式</span>
+                    {(
+                      [
+                        ["whisper", "Whisper（快、省額度）"],
+                        ["nova3", "Nova-3（標註說話者，測試中）"],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <label key={value} className="flex items-center gap-1.5">
+                        <input
+                          type="radio"
+                          name="engine"
+                          checked={engine === value}
+                          disabled={busy}
+                          onChange={() => {
+                            setEngine(value);
+                            writeStored(ENGINE_KEY, value);
+                          }}
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -683,6 +777,16 @@ export default function Home() {
               >
                 2. 複製給 Claude 整理
               </button>
+              {fullAudio && transcript && speakerLabels(transcript).length === 0 && (
+                <button
+                  onClick={addSpeakers}
+                  disabled={!passcode || busy}
+                  className="rounded-md border border-border px-4 py-2 disabled:opacity-40"
+                  title="用 Nova-3 重新辨識整場錄音並標註說話者"
+                >
+                  🗣 標註說話者
+                </button>
+              )}
               {claudeApi && (
                 <button
                   onClick={summarize}
@@ -706,7 +810,10 @@ export default function Home() {
             </div>
 
             {stage === "preparing" && <p className="text-sm text-muted">正在讀取與轉換音檔…</p>}
-            {stage === "transcribing" && (
+            {stage === "transcribing" && progress.total === 0 && (
+              <p className="text-sm text-muted">整場錄音辨識中（含說話者標註），長的會議可能要一兩分鐘…</p>
+            )}
+            {stage === "transcribing" && progress.total > 0 && (
               <div className="text-sm text-muted">
                 <p>
                   語音辨識中：第 {Math.min(progress.done + 1, progress.total)} / {progress.total} 段（總長{" "}
@@ -738,6 +845,14 @@ export default function Home() {
                   下載
                 </button>
               </div>
+              <SpeakerNames
+                transcript={transcript}
+                disabled={busy}
+                onApply={(next) => {
+                  setTranscript(next);
+                  scheduleSave({ transcript: next });
+                }}
+              />
               <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再按「複製給 Claude 整理」。</p>
               <textarea
                 value={transcript}
