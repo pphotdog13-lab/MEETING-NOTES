@@ -11,16 +11,19 @@ interface Props {
   /** 每 60 秒（與停止時）交出一段 16 kHz 音訊。 */
   onChunk: (pcm: Float32Array, startSeconds: number, index: number) => void;
   onStart: () => void;
+  /** 錄音中按「⭐ 標記這一刻」：傳回目前錄到第幾秒。 */
+  onMark: (seconds: number) => void;
   /** recording：整場壓縮錄音（給下載與說話者標註用），瀏覽器不支援時是 null。 */
   onStop: (durationSeconds: number, recording: Blob | null) => void;
   onError: (message: string) => void;
 }
 
-export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onError }: Props) {
+export default function RecorderPanel({ disabled, onChunk, onStart, onMark, onStop, onError }: Props) {
   const [state, setState] = useState<RecState>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
   const [download, setDownload] = useState<{ url: string; name: string } | null>(null);
+  const [marks, setMarks] = useState(0);
   const recRef = useRef<MicRecorder | null>(null);
   const callbacks = useRef({ onChunk, onStop, onError });
   useEffect(() => {
@@ -56,6 +59,7 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
     }
     setDownload(null);
     setElapsed(0);
+    setMarks(0);
     setState("starting");
     const rec = new MicRecorder({
       onChunk: (pcm, start, index) => callbacks.current.onChunk(pcm, start, index),
@@ -135,6 +139,19 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onStop, onEr
             </button>
             <button onClick={stop} className="rounded-full bg-foreground px-5 py-2.5 font-medium text-background">
               ■ 停止
+            </button>
+            <button
+              onClick={() => {
+                const rec = recRef.current;
+                if (!rec) return;
+                onMark(rec.elapsedSeconds);
+                setMarks((n) => n + 1);
+              }}
+              disabled={state === "paused"}
+              className="rounded-full border border-border px-4 py-2.5 font-medium disabled:opacity-40"
+              title="把現在說的這段標成重點"
+            >
+              ⭐ 標記這一刻{marks > 0 ? `（${marks}）` : ""}
             </button>
           </>
         )}

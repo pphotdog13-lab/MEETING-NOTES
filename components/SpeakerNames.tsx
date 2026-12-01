@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 
 // 逐字稿裡的「說話者 1：」「說話者 2：」可以一次改成真名。
 
-const LABEL = /^\[[\d:]+\] (說話者 \d+)：/gm;
+const LABEL = /^\[[\d:]+\] (?:⭐ )?(說話者 \d+)：/gm; // 重點標記 ⭐ 在說話者前面
 
 export function speakerLabels(transcript: string): string[] {
   const found = new Set<string>();
@@ -34,8 +34,8 @@ export default function SpeakerNames({ transcript, disabled, onApply }: Props) {
 
   // 每位說話者的第一句話，幫忙認人。
   const firstLine = (label: string) => {
-    const line = transcript.split("\n").find((l) => l.includes(`] ${label}：`));
-    return line ? line.replace(/^\[[\d:]+\] [^：]+：/, "").slice(0, 40) : "";
+    const line = transcript.split("\n").find((l) => l.includes(`] ${label}：`) || l.includes(`] ⭐ ${label}：`));
+    return line ? line.replace(/^\[[\d:]+\] (?:⭐ )?[^：]+：/, "").slice(0, 40) : "";
   };
 
   const hasAny = labels.some((l) => names[l]?.trim());

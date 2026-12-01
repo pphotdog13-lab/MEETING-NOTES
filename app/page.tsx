@@ -8,6 +8,7 @@ import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
+import TranscriptEditor from "@/components/TranscriptEditor";
 import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
 import {
   apiError,
@@ -18,6 +19,7 @@ import {
   type MeetingInput,
   type MeetingOutput,
 } from "@/lib/client-api";
+import { applyMarks } from "@/lib/highlights";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 import {
   buildTranslatePrompt,
@@ -138,7 +140,8 @@ export default function Home() {
   // 目前會議的 id。錄音時的非同步流程會讀到舊的 state，所以另外用 ref 保存最新值。
   const idRef = useRef<string | null>(null);
   // 邊錄邊辨識：一段一段排隊送出。
-  const live = useRef({ queue: Promise.resolve(), lines: [] as string[], context: "", duration: 0 });
+  // marks：錄音時按「⭐ 標記這一刻」的時間點（秒），辨識完會標到對應的那一行。
+  const live = useRef({ queue: Promise.resolve(), lines: [] as string[], context: "", duration: 0, marks: [] as number[] });
 
   useEffect(() => {
     const stored = readStored(PASSCODE_KEY);
@@ -487,7 +490,7 @@ export default function Home() {
 
   function onRecordStart() {
     resetMeeting();
-    live.current = { queue: Promise.resolve(), lines: [], context: "", duration: 0 };
+    live.current = { queue: Promise.resolve(), lines: [], context: "", duration: 0, marks: [] };
     setTitle(nowLabel());
     setStage("recording");
   }
@@ -508,7 +511,10 @@ export default function Home() {
           }
         }
         if (!result || result.lines.length === 0) return;
-        L.lines.push(...result.lines);
+        const chunkEnd = startSeconds + pcm.length / 16000;
+        const marked = applyMarks(result.lines, L.marks, chunkEnd);
+        L.marks = marked.remaining;
+        L.lines.push(...marked.lines);
         L.context = result.text || L.context;
         const text = L.lines.join("\n");
         setTranscript(text);
@@ -531,12 +537,23 @@ export default function Home() {
     });
   }
 
+  function onRecordMark(seconds: number) {
+    live.current.marks.push(seconds);
+  }
+
   async function onRecordStop(durationSeconds: number, recording: Blob | null) {
     setFullAudio(recording);
     const L = live.current;
     L.duration = durationSeconds;
     setDuration(durationSeconds);
     await L.queue; // 等最後幾段辨識完
+    if (L.marks.length > 0 && L.lines.length > 0) {
+      // 最後一段沒辨識到字、或標記落在結尾之後：標到最後一行。
+      L.lines = applyMarks(L.lines, L.marks.map(() => durationSeconds), durationSeconds).lines;
+      L.marks = [];
+      setTranscript(L.lines.join("\n"));
+      if (idRef.current) await saveNow({ transcript: L.lines.join("\n") });
+    }
     if (L.lines.length > 0) {
       setStage("transcribed");
       if (idRef.current) await saveNow({ duration_seconds: durationSeconds });
@@ -787,6 +804,7 @@ export default function Home() {
                     disabled={!passcode || (busy && stage !== "recording")}
                     onStart={onRecordStart}
                     onChunk={onRecordChunk}
+                    onMark={onRecordMark}
                     onStop={onRecordStop}
                     onError={setError}
                   />
@@ -1030,16 +1048,13 @@ export default function Home() {
                   scheduleSave({ transcript: next });
                 }}
               />
-              <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再按「複製給 Claude 整理」。</p>
-              <textarea
-                value={transcript}
-                onChange={(e) => {
-                  setTranscript(e.target.value);
-                  scheduleSave({ transcript: e.target.value });
-                }}
+              <TranscriptEditor
+                transcript={transcript}
                 readOnly={stage === "transcribing" || stage === "recording"}
-                rows={12}
-                className="w-full rounded-md border border-border bg-background p-3 font-mono text-sm leading-relaxed"
+                onChange={(next) => {
+                  setTranscript(next);
+                  scheduleSave({ transcript: next });
+                }}
               />
             </section>
           )}
