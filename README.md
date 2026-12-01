@@ -3,7 +3,8 @@
 把錄音筆的錄音檔轉成逐字稿，再用 Claude 整理成會議紀錄（摘要、討論重點、決議、待辦事項）。
 
 - **語音轉文字**：Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo`（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
-- **會議紀錄**：Anthropic Claude（`claude-opus-5-5`）
+- **會議紀錄**：預設是免費做法：按「複製給 Claude 整理」，把整理指示和逐字稿貼到 claude.ai（用你的 Claude 訂閱），再把結果貼回來存檔。
+  若在 Cloudflare 設定了 `ANTHROPIC_API_KEY`，會多一個「用 API 自動產生」按鈕（`claude-opus-5-5`，按用量付費）。
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
@@ -19,11 +20,11 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
 1. Cloudflare 後台 → **Workers & Pages → Create → Import a repository**，選這個 repo。
    - Build command：`npx opennextjs-cloudflare build`
    - Deploy command：`npx wrangler deploy`
-2. 部署完成後，到 **Settings → Variables and Secrets** 加上（都選 Secret）：
+2. 部署完成後，到 **Settings → Variables and Secrets** 加上（選 Secret）：
 
    | 名稱 | 用途 |
    |---|---|
-   | `ANTHROPIC_API_KEY` | Anthropic API key（console.anthropic.com 申請） |
+   | `ANTHROPIC_API_KEY` | （選填）Anthropic API key；設了才會出現「用 API 自動產生」，會產生 API 費用 |
    | `APP_PASSCODE` | 網頁通行碼，自己設一組，避免陌生人用掉你的額度 |
 
 3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。

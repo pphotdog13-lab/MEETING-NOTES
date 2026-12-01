@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import HistoryPanel from "@/components/HistoryPanel";
 import { formatTimestamp, prepareAudio } from "@/lib/audio-prep";
 import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
+import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 
 type Stage = "idle" | "preparing" | "transcribing" | "transcribed" | "summarizing" | "done";
 type SaveState = "none" | "saving" | "saved" | "error";
@@ -80,6 +81,11 @@ export default function Home() {
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("none");
   const [historyKey, setHistoryKey] = useState(0);
+  const [claudeApi, setClaudeApi] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
+  const [manualCopyText, setManualCopyText] = useState("");
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pendingSave = useRef<MeetingInput>({});
@@ -90,6 +96,19 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage 只能在瀏覽器端讀
     if (stored) setPasscode(stored);
   }, []);
+
+  // 伺服器有設定 Anthropic API key 才顯示「自動產生」按鈕；沒設定就只用免費的複製到 claude.ai。
+  useEffect(() => {
+    if (!passcode) return;
+    let cancelled = false;
+    fetch("/api/config", { headers: { "x-passcode": passcode } })
+      .then((res) => (res.ok ? (res.json() as Promise<{ claudeApi?: boolean }>) : { claudeApi: false }))
+      .then((cfg) => !cancelled && setClaudeApi(Boolean(cfg.claudeApi)))
+      .catch(() => !cancelled && setClaudeApi(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [passcode]);
 
   const busy = stage === "preparing" || stage === "transcribing" || stage === "summarizing";
 
@@ -167,7 +186,15 @@ export default function Home() {
     setStage("idle");
     setCurrentId(null);
     setSaveState("none");
+    resetClaudeHandoff();
     if (inputRef.current) inputRef.current.value = "";
+  }
+
+  function resetClaudeHandoff() {
+    setCopyState("idle");
+    setManualCopyText("");
+    setPasteOpen(false);
+    setPasteText("");
   }
 
   async function openMeeting(id: string) {
@@ -189,6 +216,7 @@ export default function Home() {
       setError("");
       setStage(m.minutes ? "done" : m.transcript ? "transcribed" : "idle");
       setSaveState("saved");
+      resetClaudeHandoff();
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
       setError((err as Error).message);
@@ -309,12 +337,43 @@ export default function Home() {
       abortRef.current = null;
     }
 
-    if (text && !text.includes("⚠️ 產生失敗")) {
-      const defaultTitle = fileName.replace(/\.[^.]+$/, "");
-      const newTitle = !title || title === defaultTitle ? (titleFromMinutes(text) ?? title) : title;
-      setTitle(newTitle);
-      await saveNow({ minutes: text, title: newTitle, transcript, notes, meeting_date: date });
+    if (text && !text.includes("⚠️ 產生失敗")) await saveMinutes(text);
+  }
+
+  /** 存會議紀錄；標題還是預設檔名時，改用紀錄裡的 "# 標題"。 */
+  async function saveMinutes(text: string) {
+    const defaultTitle = fileName.replace(/\.[^.]+$/, "");
+    const newTitle = !title || title === defaultTitle ? (titleFromMinutes(text) ?? title) : title;
+    setTitle(newTitle);
+    await saveNow({ minutes: text, title: newTitle, transcript, notes, meeting_date: date });
+  }
+
+  // ---- 免費做法：複製到 claude.ai，再把結果貼回來 ----
+
+  async function copyForClaude() {
+    const text = buildClipboardPrompt({ transcript, date, notes });
+    setPasteOpen(true);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied");
+      setManualCopyText("");
+    } catch {
+      // 瀏覽器不允許自動複製時，顯示文字讓使用者自己全選複製。
+      setCopyState("manual");
+      setManualCopyText(text);
     }
+  }
+
+  async function savePasted() {
+    const text = pasteText.trim();
+    if (!text) return;
+    setError("");
+    setMinutes(text);
+    setStage("done");
+    setPasteOpen(false);
+    setPasteText("");
+    setCopyState("idle");
+    await saveMinutes(text);
   }
 
   const baseName = (title || fileName.replace(/\.[^.]+$/, "") || "meeting").replace(/[\\/:*?"<>|]/g, "_");
@@ -476,12 +535,22 @@ export default function Home() {
                 1. 轉成逐字稿
               </button>
               <button
-                onClick={summarize}
-                disabled={!transcript.trim() || !passcode || busy}
+                onClick={copyForClaude}
+                disabled={!transcript.trim() || busy}
                 className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
               >
-                {minutes ? "2. 重新產生會議紀錄" : "2. 產生會議紀錄"}
+                2. 複製給 Claude 整理
               </button>
+              {claudeApi && (
+                <button
+                  onClick={summarize}
+                  disabled={!transcript.trim() || !passcode || busy}
+                  className="rounded-md border border-border px-4 py-2 disabled:opacity-40"
+                  title="用 Anthropic API 自動產生（會產生 API 費用）"
+                >
+                  {minutes ? "用 API 重新產生" : "用 API 自動產生"}
+                </button>
+              )}
               {busy && (
                 <button onClick={() => abortRef.current?.abort()} className="rounded-md border border-border px-4 py-2">
                   停止
@@ -524,7 +593,7 @@ export default function Home() {
                   下載
                 </button>
               </div>
-              <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再按「產生會議紀錄」。</p>
+              <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再按「複製給 Claude 整理」。</p>
               <textarea
                 value={transcript}
                 onChange={(e) => {
@@ -538,11 +607,74 @@ export default function Home() {
             </section>
           )}
 
+          {transcript && pasteOpen && (
+            <section className="mt-6 rounded-xl border-2 border-accent bg-surface p-5">
+              <h2 className="mb-2 font-semibold">交給 Claude 整理</h2>
+              {copyState === "copied" && (
+                <p className="mb-3 text-sm text-accent">✓ 已複製「整理指示 + 逐字稿」</p>
+              )}
+              <ol className="mb-3 list-decimal space-y-1 pl-5 text-sm leading-relaxed">
+                <li>
+                  開啟{" "}
+                  <a href="https://claude.ai/new" target="_blank" rel="noreferrer" className="text-accent underline">
+                    claude.ai 新對話
+                  </a>
+                  ，按 Ctrl+V 貼上後送出。
+                </li>
+                <li>Claude 回覆完，按回覆下方的「複製」按鈕。</li>
+                <li>貼到下面的框裡，按「儲存會議紀錄」。</li>
+              </ol>
+              {copyState === "manual" && (
+                <label className="mb-3 block text-sm">
+                  <span className="mb-1 block text-danger">
+                    瀏覽器不允許自動複製，請點進框內按 Ctrl+A 全選、Ctrl+C 複製：
+                  </span>
+                  <textarea
+                    readOnly
+                    value={manualCopyText}
+                    onFocus={(e) => e.currentTarget.select()}
+                    rows={4}
+                    className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs"
+                  />
+                </label>
+              )}
+              <textarea
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                placeholder="把 Claude 產生的會議紀錄貼在這裡"
+                rows={8}
+                className="w-full rounded-md border border-border bg-background p-3 text-sm leading-relaxed"
+              />
+              <div className="mt-3 flex flex-wrap gap-3">
+                <button
+                  onClick={savePasted}
+                  disabled={!pasteText.trim()}
+                  className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
+                >
+                  儲存會議紀錄
+                </button>
+                <button onClick={copyForClaude} className="rounded-md border border-border px-4 py-2">
+                  再複製一次
+                </button>
+                <button onClick={resetClaudeHandoff} className="rounded-md border border-border px-4 py-2">
+                  取消
+                </button>
+              </div>
+            </section>
+          )}
+
           {minutes && (
             <section className="mt-6 rounded-xl border border-border bg-surface p-5">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h2 className="font-semibold">會議紀錄</h2>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    onClick={() => setPasteOpen(true)}
+                    className="rounded-md border border-border px-3 py-1 text-sm"
+                    title="貼上 Claude 新產生的版本，取代目前的紀錄"
+                  >
+                    貼上新版本
+                  </button>
                   <button
                     onClick={() => navigator.clipboard.writeText(minutes)}
                     className="rounded-md border border-border px-3 py-1 text-sm"
