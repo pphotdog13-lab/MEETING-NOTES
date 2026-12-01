@@ -1,8 +1,9 @@
 // 前端呼叫 /api/* 的小工具：統一帶通行碼、統一處理錯誤訊息。
 
 import type { Meeting, MeetingInput, MeetingOutput, MeetingSummary } from "./db";
+import type { JobKind, JobRow } from "./jobs";
 
-export type { Meeting, MeetingInput, MeetingOutput, MeetingSummary };
+export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary };
 
 export async function apiError(res: Response): Promise<string> {
   const data = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -48,4 +49,17 @@ export const meetingsApi = {
       `/api/meetings/${id}/outputs?kind=${encodeURIComponent(kind)}&variant=${encodeURIComponent(variant)}`,
       { method: "DELETE" },
     ),
+  listJobs: (passcode: string, id: string) =>
+    call<{ jobs: JobRow[] }>(passcode, `/api/meetings/${id}/jobs`).then((r) => r.jobs),
+  createJob: (passcode: string, id: string, kind: JobKind, variant: string, prompt: string) =>
+    call<{ job: JobRow }>(passcode, `/api/meetings/${id}/jobs`, {
+      method: "POST",
+      body: JSON.stringify({ kind, variant, prompt }),
+    }).then((r) => r.job),
+  cancelJob: (passcode: string, id: string, jobId: string) =>
+    call<{ ok: true }>(passcode, `/api/meetings/${id}/jobs?job=${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    }),
+  config: (passcode: string) =>
+    call<{ homeserver: { enabled: boolean; lastSeenAt: number | null } }>(passcode, "/api/config"),
 };

@@ -11,6 +11,16 @@
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
+## homeserver 自動處理（Claude 訂閱）
+
+家裡 homeserver 上的 [claude-proxy](https://github.com/pphotdog13-lab/claude-proxy) 會定時來領工作，用 Claude 訂閱（Agent SDK + OAuth，不用 API key）
+產生會議紀錄或翻譯，交回後網頁自動顯示。指示和內容與「複製給 Claude」的是同一份。
+
+- `GET /api/jobs/pending`：領工作（`Authorization: Bearer $JOB_RUNNER_SECRET`）
+- `POST /api/jobs/{id}/result`：交回 `{ output }`，或 `{ error, retry }`（`retry: true` 代表訂閱額度用完，工作延後放回佇列）
+- 領走 20 分鐘沒交回會自動放回佇列；排隊超過一天放棄
+- homeserver 每次領工作會更新心跳（最多每分鐘寫一次），網頁據此顯示是否在線
+
 ## 錄音筆檔案格式
 
 錄音筆（PNote）D 槽裡的 `.opus` 不是標準 Ogg Opus，而是一串裸的 Opus 封包：
@@ -28,6 +38,7 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
    | 名稱 | 用途 |
    |---|---|
    | `APP_PASSCODE` | 網頁通行碼，自己設一組，避免陌生人用掉你的額度 |
+   | `JOB_RUNNER_SECRET` | （選填）homeserver 自動處理用的密鑰，隨機產生一長串；homeserver 的 `MEETING_NOTES_SECRET` 填同一串。設了才會出現「🏠 自動整理／自動翻譯」 |
 
 3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。
 4. D1 資料庫也不用手動建：`wrangler.jsonc` 的 `d1_databases` 沒寫 `database_id`，第一次部署時 wrangler 會自動建立名為 `meeting-notes` 的資料庫；資料表由程式第一次使用時自動建立。

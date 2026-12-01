@@ -5,10 +5,19 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import HistoryPanel from "@/components/HistoryPanel";
+import JobList, { HomeserverStatus } from "@/components/JobList";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
 import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
-import { apiError, meetingsApi, type Meeting, type MeetingInput, type MeetingOutput } from "@/lib/client-api";
+import {
+  apiError,
+  meetingsApi,
+  type JobKind,
+  type JobRow,
+  type Meeting,
+  type MeetingInput,
+  type MeetingOutput,
+} from "@/lib/client-api";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 import {
   buildTranslatePrompt,
@@ -109,6 +118,12 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState("minutes");
   const [translateLang, setTranslateLang] = useState<TranslateLanguage>("en");
   const [translateSource, setTranslateSource] = useState<TranslateSource>("transcript");
+  const [homeserver, setHomeserver] = useState<{ enabled: boolean; lastSeenAt: number | null }>({
+    enabled: false,
+    lastSeenAt: null,
+  });
+  const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [clock, setClock] = useState(() => Date.now());
   const [mode, setMode] = useState<InputMode>("upload");
   const [livePending, setLivePending] = useState(0);
   const [fromHistory, setFromHistory] = useState(false);
@@ -131,6 +146,59 @@ export default function Home() {
     if (stored) setPasscode(stored);
     if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
   }, []);
+
+  // 給「幾分鐘前／後」之類的顯示用的時間，每 15 秒更新。
+  useEffect(() => {
+    const t = setInterval(() => setClock(Date.now()), 15_000);
+    return () => clearInterval(t);
+  }, []);
+
+  // homeserver（claude-proxy）自動處理是否可用、是否在線；每分鐘更新一次。
+  useEffect(() => {
+    if (!passcode) return;
+    let cancelled = false;
+    const load = () =>
+      meetingsApi
+        .config(passcode)
+        .then((c) => !cancelled && setHomeserver(c.homeserver))
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [passcode]);
+
+  // 這場會議有工作在排隊或處理中，就每 5 秒查一次；有工作完成就把結果載進畫面。
+  const activeJobs = jobs.some((j) => j.status === "pending" || j.status === "claimed");
+  useEffect(() => {
+    if (!currentId || !passcode) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const latest = await meetingsApi.listJobs(passcode, currentId);
+        if (cancelled || idRef.current !== currentId) return;
+        setJobs((prev) => {
+          const finishedNow = latest.filter(
+            (j) => j.status === "done" && prev.some((p) => p.id === j.id && p.status !== "done"),
+          );
+          if (finishedNow.length > 0) void loadResults(currentId, finishedNow);
+          return latest;
+        });
+      } catch {
+        /* 下次再試 */
+      }
+    };
+    void poll();
+    if (!activeJobs) return () => void (cancelled = true);
+    const t = setInterval(poll, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadResults 只讀 ref 與 setter
+  }, [currentId, passcode, activeJobs]);
 
   const busy =
     stage === "preparing" || stage === "transcribing" || stage === "recording";
@@ -219,6 +287,7 @@ export default function Home() {
     setHandoff(null);
     setOutputs([]);
     setActiveTab("minutes");
+    setJobs([]);
     if (inputRef.current) inputRef.current.value = "";
   }
 
@@ -249,6 +318,7 @@ export default function Home() {
       setTranscript(m.transcript);
       setMinutes(m.minutes);
       setOutputs(m.outputs ?? []);
+      setJobs([]);
       setActiveTab(m.minutes || !m.outputs?.length ? "minutes" : `${m.outputs[0].kind}:${m.outputs[0].variant}`);
       setError("");
       setStage(m.minutes ? "done" : m.transcript ? "transcribed" : "idle");
@@ -543,6 +613,59 @@ export default function Home() {
     }
   }
 
+  // ---- 交給 homeserver（claude-proxy，用 Claude 訂閱自動處理） ----
+
+  async function startJob(kind: JobKind, variant: string, prompt: string) {
+    setError("");
+    const id = idRef.current ?? (await saveNow({ title, meeting_date: date, notes, transcript, language }));
+    if (!id) return;
+    try {
+      const job = await meetingsApi.createJob(passcode, id, kind, variant, prompt);
+      setJobs((list) => [job, ...list.filter((j) => j.id !== job.id)]);
+    } catch (err) {
+      setError(`排入 homeserver 失敗：${(err as Error).message}`);
+    }
+  }
+
+  function startMinutesJob() {
+    void startJob("minutes", "", buildClipboardPrompt({ transcript, date, notes }));
+  }
+
+  function startTranslateJob(lang = translateLang, source = translateSource) {
+    const text = source === "minutes" ? minutes : transcript;
+    if (!text.trim()) return;
+    void startJob("translation", translationVariant(lang, source), buildTranslatePrompt({ lang, source, text }));
+  }
+
+  async function cancelJob(job: JobRow) {
+    if (!currentId) return;
+    try {
+      await meetingsApi.cancelJob(passcode, currentId, job.id);
+      setJobs((list) => list.filter((j) => j.id !== job.id));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  /** homeserver 完成工作後，把新的會議紀錄／翻譯載進畫面（不動使用者正在編輯的其他欄位）。 */
+  async function loadResults(id: string, finished: JobRow[]) {
+    try {
+      const m = await meetingsApi.get(passcode, id);
+      if (idRef.current !== id) return;
+      if (finished.some((j) => j.kind === "minutes")) {
+        setMinutes(m.minutes);
+        setTitle(m.title);
+        setStage("done");
+      }
+      setOutputs(m.outputs ?? []);
+      const last = finished[finished.length - 1];
+      setActiveTab(last.kind === "minutes" ? "minutes" : `${last.kind}:${last.variant}`);
+      setHistoryKey((k) => k + 1);
+    } catch {
+      /* 使用者可以重新開啟這筆紀錄 */
+    }
+  }
+
   async function removeOutput(o: MeetingOutput) {
     if (!idRef.current || !confirm(`刪除「${translationLabel(o.variant)}」翻譯？`)) return;
     try {
@@ -780,6 +903,16 @@ export default function Home() {
               >
                 2. 複製給 Claude 整理
               </button>
+              {homeserver.enabled && (
+                <button
+                  onClick={startMinutesJob}
+                  disabled={!transcript.trim() || busy}
+                  className="rounded-md border border-accent px-4 py-2 font-medium text-accent disabled:opacity-40"
+                  title="交給家裡的 homeserver 用 Claude 訂閱自動整理，完成後會自動出現"
+                >
+                  🏠 自動整理
+                </button>
+              )}
               {fullAudio && transcript && speakerLabels(transcript).length === 0 && (
                 <button
                   onClick={addSpeakers}
@@ -858,6 +991,21 @@ export default function Home() {
                 >
                   複製給 Claude 翻譯
                 </button>
+                {homeserver.enabled && (
+                  <button
+                    onClick={() => startTranslateJob()}
+                    disabled={busy || (translateSource === "minutes" && !minutes)}
+                    className="rounded-md border border-accent px-3 py-1.5 text-accent disabled:opacity-40"
+                  >
+                    🏠 自動翻譯
+                  </button>
+                )}
+              </div>
+            )}
+            {homeserver.enabled && transcript.trim() && (
+              <div className="space-y-1">
+                <HomeserverStatus lastSeenAt={homeserver.lastSeenAt} now={clock} />
+                <JobList jobs={jobs} now={clock} onCancel={cancelJob} />
               </div>
             )}
             {error && <p className="text-sm text-danger">{error}</p>}

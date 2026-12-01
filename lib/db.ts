@@ -71,16 +71,34 @@ const OUTPUTS = `CREATE TABLE IF NOT EXISTS outputs (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (meeting_id, kind, variant)
 )`;
+// 交給 homeserver 的工作佇列（lib/jobs.ts）
+const JOBS = `CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  meeting_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  variant TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  not_before INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  claimed_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  claimed_at INTEGER NOT NULL DEFAULT 0,
+  finished_at INTEGER NOT NULL DEFAULT 0
+)`;
+const JOBS_INDEX = "CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, created_at)";
+const META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
 
 let schemaReady: Promise<void> | null = null;
 
-async function getDb(): Promise<D1Database> {
+export async function getDb(): Promise<D1Database> {
   const { env } = getCloudflareContext();
   if (!env.DB) throw new Error("找不到 D1 資料庫（wrangler.jsonc 的 DB binding）");
   if (!schemaReady) {
-    schemaReady = env.DB.batch([env.DB.prepare(SCHEMA), env.DB.prepare(INDEX), env.DB.prepare(OUTPUTS)]).then(
-      () => undefined,
-    );
+    schemaReady = env.DB.batch(
+      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META].map((sql) => env.DB.prepare(sql)),
+    ).then(() => undefined);
     schemaReady.catch(() => {
       schemaReady = null; // 下次請求再試一次
     });
@@ -202,6 +220,7 @@ export async function deleteMeeting(id: string): Promise<boolean> {
   const [result] = await db.batch([
     db.prepare("DELETE FROM meetings WHERE id = ?").bind(id),
     db.prepare("DELETE FROM outputs WHERE meeting_id = ?").bind(id),
+    db.prepare("DELETE FROM jobs WHERE meeting_id = ?").bind(id),
   ]);
   return (result.meta.changes ?? 0) > 0;
 }
