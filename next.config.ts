@@ -3,6 +3,9 @@ import { initOpenNextCloudflareForDev } from "@opennextjs/cloudflare";
 
 const nextConfig: NextConfig = {
   turbopack: {
+    resolveAlias: {
+      "@eshaz/web-worker": "./lib/web-worker-shim.js",
+    },
     rules: {
       "*.css": {
         loaders: ["@tailwindcss/turbopack"],

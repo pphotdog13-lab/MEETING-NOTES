@@ -1,12 +1,7 @@
 // 瀏覽器端：把使用者選的錄音檔切成小段，每段轉成 16 kHz 單聲道 WAV，
 // 再逐段送到 /api/transcribe。切段可以避免長會議一次塞爆記憶體或請求大小上限。
 
-import {
-  isDeviceRawOpus,
-  packetsDurationSeconds,
-  packetsToOggOpus,
-  splitDevicePackets,
-} from "./device-opus";
+import { isDeviceRawOpus, packetsDurationSeconds, splitDevicePackets } from "./device-opus";
 
 export const TARGET_SAMPLE_RATE = 16000;
 export const CHUNK_SECONDS = 120; // 每段 2 分鐘（WAV 約 3.8 MB）
@@ -40,14 +35,23 @@ export async function prepareAudio(file: File): Promise<PreparedAudio> {
       durationSeconds: total,
       chunkCount,
       async *chunks() {
-        let start = 0;
-        for (let i = 0; i < chunkCount; i++) {
-          const group = packets.slice(i * packetsPerChunk, (i + 1) * packetsPerChunk);
-          const ogg = packetsToOggOpus(group);
-          const pcm = await decodeToMono16k(ogg.buffer as ArrayBuffer);
-          const dur = pcm.length / TARGET_SAMPLE_RATE;
-          yield { index: i, startSeconds: start, durationSeconds: dur, wav: encodeWav(pcm) };
-          start += dur;
+        // 用 WebAssembly 版的 libopus 直接解碼成 16 kHz，不依賴瀏覽器本身支不支援 Opus
+        // （iPhone / iPad 的 Safari 也能用）。只在用到時才載入。
+        const { OpusDecoder } = await import("opus-decoder");
+        const decoder = new OpusDecoder({ channels: 1, sampleRate: TARGET_SAMPLE_RATE, preSkip: 0 });
+        await decoder.ready;
+        try {
+          let start = 0;
+          for (let i = 0; i < chunkCount; i++) {
+            const group = packets.slice(i * packetsPerChunk, (i + 1) * packetsPerChunk);
+            const { channelData, samplesDecoded } = decoder.decodeFrames(group);
+            const pcm = channelData[0].subarray(0, samplesDecoded);
+            const dur = pcm.length / TARGET_SAMPLE_RATE;
+            yield { index: i, startSeconds: start, durationSeconds: dur, wav: encodeWav(pcm) };
+            start += dur;
+          }
+        } finally {
+          decoder.free();
         }
       },
     };
@@ -96,7 +100,7 @@ async function decodeToMono16k(buffer: ArrayBuffer): Promise<Float32Array> {
   return rendered.getChannelData(0);
 }
 
-function encodeWav(samples: Float32Array): Blob {
+export function encodeWav(samples: Float32Array): Blob {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   const writeStr = (off: number, s: string) => {

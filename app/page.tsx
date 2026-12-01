@@ -4,11 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import HistoryPanel from "@/components/HistoryPanel";
-import { formatTimestamp, prepareAudio } from "@/lib/audio-prep";
+import RecorderPanel from "@/components/RecorderPanel";
+import { encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
 import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
 
-type Stage = "idle" | "preparing" | "transcribing" | "transcribed" | "summarizing" | "done";
+type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "summarizing" | "done";
+type InputMode = "upload" | "record";
 type SaveState = "none" | "saving" | "saved" | "error";
 
 interface Segment {
@@ -54,6 +56,12 @@ function titleFromMinutes(md: string): string | null {
   return m ? m[1].trim() : null;
 }
 
+function nowLabel(): string {
+  const d = new Date();
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  return `錄音 ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function download(filename: string, text: string, type = "text/markdown") {
   const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
   const a = document.createElement("a");
@@ -86,10 +94,18 @@ export default function Home() {
   const [manualCopyText, setManualCopyText] = useState("");
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
+  const [mode, setMode] = useState<InputMode>("upload");
+  const [livePending, setLivePending] = useState(0);
+  const [fromHistory, setFromHistory] = useState(false);
+  const [recorderKey, setRecorderKey] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pendingSave = useRef<MeetingInput>({});
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 目前會議的 id。錄音時的非同步流程會讀到舊的 state，所以另外用 ref 保存最新值。
+  const idRef = useRef<string | null>(null);
+  // 邊錄邊辨識：一段一段排隊送出。
+  const live = useRef({ queue: Promise.resolve(), lines: [] as string[], context: "", duration: 0 });
 
   useEffect(() => {
     const stored = readStored(PASSCODE_KEY);
@@ -110,7 +126,13 @@ export default function Home() {
     };
   }, [passcode]);
 
-  const busy = stage === "preparing" || stage === "transcribing" || stage === "summarizing";
+  const busy =
+    stage === "preparing" || stage === "transcribing" || stage === "recording" || stage === "summarizing";
+
+  function setMeetingId(id: string | null) {
+    idRef.current = id;
+    setCurrentId(id);
+  }
 
   // ---- 儲存 ----
 
@@ -136,11 +158,11 @@ export default function Home() {
 
   /** 使用者編輯欄位時呼叫：已經存過的會議會在停手一下後自動存檔。 */
   function scheduleSave(fields: MeetingInput) {
-    if (!currentId) return;
+    const id = idRef.current;
+    if (!id) return;
     pendingSave.current = { ...pendingSave.current, ...fields };
     setSaveState("saving");
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    const id = currentId;
     saveTimer.current = setTimeout(() => void flushSave(id), AUTOSAVE_MS);
   }
 
@@ -148,7 +170,7 @@ export default function Home() {
   async function saveNow(fields: MeetingInput): Promise<string | null> {
     setSaveState("saving");
     try {
-      let id = currentId;
+      let id = idRef.current;
       if (id) {
         if (saveTimer.current) clearTimeout(saveTimer.current);
         const merged = { ...pendingSave.current, ...fields };
@@ -157,7 +179,7 @@ export default function Home() {
       } else {
         const created = await meetingsApi.create(passcode, fields);
         id = created.id;
-        setCurrentId(id);
+        setMeetingId(id);
       }
       setSaveState("saved");
       setHistoryKey((k) => k + 1);
@@ -184,10 +206,18 @@ export default function Home() {
     setMinutes("");
     setError("");
     setStage("idle");
-    setCurrentId(null);
+    setMeetingId(null);
     setSaveState("none");
+    setFromHistory(false);
     resetClaudeHandoff();
     if (inputRef.current) inputRef.current.value = "";
+  }
+
+  /** 「＋ 新會議」：清空畫面，錄音元件也重來。 */
+  function startNewMeeting() {
+    if (busy) return;
+    resetMeeting();
+    setRecorderKey((k) => k + 1);
   }
 
   function resetClaudeHandoff() {
@@ -204,7 +234,8 @@ export default function Home() {
       const m: Meeting = await meetingsApi.get(passcode, id);
       setFile(null);
       if (inputRef.current) inputRef.current.value = "";
-      setCurrentId(m.id);
+      setMeetingId(m.id);
+      setFromHistory(true);
       setFileName(m.file_name);
       setDuration(m.duration_seconds);
       setDate(m.meeting_date || todayString());
@@ -239,6 +270,35 @@ export default function Home() {
 
   // ---- 轉逐字稿 ----
 
+  /** 送一段 WAV 去辨識，回傳加上時間戳的逐字稿行。 */
+  async function sendChunk(
+    wav: Blob,
+    startSeconds: number,
+    context: string,
+    signal?: AbortSignal,
+  ): Promise<{ lines: string[]; text: string }> {
+    const form = new FormData();
+    form.append("audio", wav, "chunk.wav");
+    form.append("language", language);
+    form.append("context", context);
+    form.append("offset", String(startSeconds));
+    const res = await fetch("/api/transcribe", {
+      method: "POST",
+      headers: { "x-passcode": passcode },
+      body: form,
+      signal,
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    const data = (await res.json()) as { text: string; segments: Segment[] };
+    const lines =
+      data.segments.length > 0
+        ? data.segments.map((s) => `[${formatTimestamp(s.start)}] ${s.text}`)
+        : data.text
+          ? [`[${formatTimestamp(startSeconds)}] ${data.text}`]
+          : [];
+    return { lines, text: data.text };
+  }
+
   async function transcribe() {
     if (!file) return;
     setError("");
@@ -258,25 +318,9 @@ export default function Home() {
 
       let context = "";
       for await (const chunk of prepared.chunks()) {
-        const form = new FormData();
-        form.append("audio", chunk.wav, `chunk-${chunk.index}.wav`);
-        form.append("language", language);
-        form.append("context", context);
-        form.append("offset", String(chunk.startSeconds));
-        const res = await fetch("/api/transcribe", {
-          method: "POST",
-          headers: { "x-passcode": passcode },
-          body: form,
-          signal: abort.signal,
-        });
-        if (!res.ok) throw new Error(await apiError(res));
-        const data = (await res.json()) as { text: string; segments: Segment[] };
-        if (data.segments.length > 0) {
-          for (const s of data.segments) lines.push(`[${formatTimestamp(s.start)}] ${s.text}`);
-        } else if (data.text) {
-          lines.push(`[${formatTimestamp(chunk.startSeconds)}] ${data.text}`);
-        }
-        context = data.text || context;
+        const result = await sendChunk(chunk.wav, chunk.startSeconds, context, abort.signal);
+        lines.push(...result.lines);
+        context = result.text || context;
         setTranscript(lines.join("\n"));
         setProgress((p) => ({ ...p, done: chunk.index + 1 }));
       }
@@ -301,6 +345,68 @@ export default function Home() {
         transcript: lines.join("\n"),
         minutes: "",
       });
+    }
+  }
+
+  // ---- 直接錄音（邊錄邊辨識） ----
+
+  function onRecordStart() {
+    resetMeeting();
+    live.current = { queue: Promise.resolve(), lines: [], context: "", duration: 0 };
+    setTitle(nowLabel());
+    setStage("recording");
+  }
+
+  function onRecordChunk(pcm: Float32Array, startSeconds: number) {
+    const L = live.current;
+    const wav = encodeWav(pcm);
+    L.duration = Math.max(L.duration, startSeconds + pcm.length / 16000);
+    setLivePending((n) => n + 1);
+    L.queue = L.queue.then(async () => {
+      try {
+        let result: { lines: string[]; text: string } | null = null;
+        for (let attempt = 0; attempt < 2 && !result; attempt++) {
+          try {
+            result = await sendChunk(wav, startSeconds, L.context);
+          } catch (err) {
+            if (attempt === 1) throw err;
+          }
+        }
+        if (!result || result.lines.length === 0) return;
+        L.lines.push(...result.lines);
+        L.context = result.text || L.context;
+        const text = L.lines.join("\n");
+        setTranscript(text);
+        setDuration(L.duration);
+        // 每段辨識完就存檔，萬一瀏覽器當掉也不會整場不見。
+        await saveNow({
+          title: title || nowLabel(),
+          meeting_date: date,
+          file_name: "",
+          duration_seconds: L.duration,
+          language,
+          notes,
+          transcript: text,
+        });
+      } catch (err) {
+        setError(`第 ${formatTimestamp(startSeconds)} 起的這段辨識失敗：${(err as Error).message}`);
+      } finally {
+        setLivePending((n) => n - 1);
+      }
+    });
+  }
+
+  async function onRecordStop(durationSeconds: number) {
+    const L = live.current;
+    L.duration = durationSeconds;
+    setDuration(durationSeconds);
+    await L.queue; // 等最後幾段辨識完
+    if (L.lines.length > 0) {
+      setStage("transcribed");
+      if (idRef.current) await saveNow({ duration_seconds: durationSeconds });
+    } else {
+      setStage("idle");
+      setError((e) => e || "沒有辨識到任何語音內容。");
     }
   }
 
@@ -389,7 +495,7 @@ export default function Home() {
     <main className="mx-auto max-w-6xl px-4 py-8 sm:py-12">
       <header className="mb-8">
         <h1 className="text-2xl font-bold">會議紀錄</h1>
-        <p className="mt-1 text-sm text-muted">上傳錄音筆的錄音檔 → 轉成逐字稿 → 自動整理成會議紀錄</p>
+        <p className="mt-1 text-sm text-muted">上傳錄音檔或直接錄音 → 轉成逐字稿 → 整理成會議紀錄</p>
       </header>
 
       <div className="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
@@ -400,8 +506,8 @@ export default function Home() {
               currentId={currentId}
               refreshKey={historyKey}
               onOpen={openMeeting}
-              onDeleted={(id) => id === currentId && resetMeeting()}
-              onNew={resetMeeting}
+              onDeleted={(id) => id === currentId && startNewMeeting()}
+              onNew={startNewMeeting}
             />
           </div>
         </aside>
@@ -448,53 +554,87 @@ export default function Home() {
               </label>
             </div>
 
-            {currentId && !file ? (
+            {fromHistory ? (
               <div className="rounded-lg border border-border px-4 py-3 text-sm">
                 <span className="text-muted">從歷史紀錄開啟：</span>
-                <span className="font-medium break-all">{fileName || "（沒有原始檔名）"}</span>
+                <span className="font-medium break-all">{fileName || title || "（沒有原始檔名）"}</span>
                 {duration > 0 && <span className="ml-2 text-muted">{formatTimestamp(duration)}</span>}
                 <span className="mt-1 block text-xs text-muted">
                   錄音檔本身沒有存起來；要重新辨識的話，按左邊「＋ 新會議」再上傳一次。
                 </span>
               </div>
             ) : (
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => !busy && inputRef.current?.click()}
-                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && !busy && inputRef.current?.click()}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragOver(true);
-                }}
-                onDragLeave={() => setDragOver(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragOver(false);
-                  if (!busy) pickFile(e.dataTransfer.files[0]);
-                }}
-                className={`cursor-pointer rounded-lg border-2 border-dashed px-4 py-8 text-center transition ${
-                  dragOver ? "border-accent bg-background" : "border-border"
-                }`}
-              >
-                <input
-                  ref={inputRef}
-                  type="file"
-                  accept=".opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,audio/*"
-                  className="hidden"
-                  onChange={(e) => pickFile(e.target.files?.[0])}
-                />
-                {file ? (
-                  <p>
-                    <span className="font-medium break-all">{file.name}</span>
-                    <span className="ml-2 text-sm text-muted">
-                      {file.size < 1024 * 1024
-                        ? `${Math.ceil(file.size / 1024)} KB`
-                        : `${(file.size / 1024 / 1024).toFixed(1)} MB`}
-                    </span>
-                  </p>
+              <div className="space-y-3">
+                <div className="inline-flex rounded-lg border border-border p-1 text-sm" role="tablist">
+                  {(
+                    [
+                      ["upload", "📁 上傳錄音檔"],
+                      ["record", "🎙 直接錄音"],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      role="tab"
+                      aria-selected={mode === value}
+                      disabled={busy}
+                      onClick={() => setMode(value)}
+                      className={`rounded-md px-3 py-1.5 disabled:opacity-60 ${
+                        mode === value ? "bg-accent text-accent-fg" : "text-muted"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {mode === "record" ? (
+                  <RecorderPanel
+                    key={recorderKey}
+                    disabled={!passcode || (busy && stage !== "recording")}
+                    onStart={onRecordStart}
+                    onChunk={onRecordChunk}
+                    onStop={onRecordStop}
+                    onError={setError}
+                  />
                 ) : (
-                  <p className="text-muted">把錄音檔拖到這裡，或點一下選擇檔案（錄音筆 D 槽的 .opus 也可以）</p>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => !busy && inputRef.current?.click()}
+                    onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && !busy && inputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOver(true);
+                    }}
+                    onDragLeave={() => setDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragOver(false);
+                      if (!busy) pickFile(e.dataTransfer.files[0]);
+                    }}
+                    className={`cursor-pointer rounded-lg border-2 border-dashed px-4 py-8 text-center transition ${
+                      dragOver ? "border-accent bg-background" : "border-border"
+                    }`}
+                  >
+                    <input
+                      ref={inputRef}
+                      type="file"
+                      accept=".opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,audio/*"
+                      className="hidden"
+                      onChange={(e) => pickFile(e.target.files?.[0])}
+                    />
+                    {file ? (
+                      <p>
+                        <span className="font-medium break-all">{file.name}</span>
+                        <span className="ml-2 text-sm text-muted">
+                          {file.size < 1024 * 1024
+                            ? `${Math.ceil(file.size / 1024)} KB`
+                            : `${(file.size / 1024 / 1024).toFixed(1)} MB`}
+                        </span>
+                      </p>
+                    ) : (
+                      <p className="text-muted">把錄音檔拖到這裡，或點一下選擇檔案（錄音筆 D 槽的 .opus 也可以）</p>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -527,13 +667,15 @@ export default function Home() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <button
-                onClick={transcribe}
-                disabled={!file || !passcode || busy}
-                className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
-              >
-                1. 轉成逐字稿
-              </button>
+              {mode === "upload" && !fromHistory && (
+                <button
+                  onClick={transcribe}
+                  disabled={!file || !passcode || busy}
+                  className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
+                >
+                  1. 轉成逐字稿
+                </button>
+              )}
               <button
                 onClick={copyForClaude}
                 disabled={!transcript.trim() || busy}
@@ -551,7 +693,7 @@ export default function Home() {
                   {minutes ? "用 API 重新產生" : "用 API 自動產生"}
                 </button>
               )}
-              {busy && (
+              {busy && stage !== "recording" && (
                 <button onClick={() => abortRef.current?.abort()} className="rounded-md border border-border px-4 py-2">
                   停止
                 </button>
@@ -579,6 +721,9 @@ export default function Home() {
               </div>
             )}
             {stage === "summarizing" && <p className="text-sm text-muted">Claude 正在整理會議紀錄…</p>}
+            {livePending > 0 && (
+              <p className="text-sm text-muted">語音辨識中…（還有 {livePending} 段在處理）</p>
+            )}
             {error && <p className="text-sm text-danger">{error}</p>}
           </section>
 
@@ -600,7 +745,7 @@ export default function Home() {
                   setTranscript(e.target.value);
                   scheduleSave({ transcript: e.target.value });
                 }}
-                readOnly={stage === "transcribing"}
+                readOnly={stage === "transcribing" || stage === "recording"}
                 rows={12}
                 className="w-full rounded-md border border-border bg-background p-3 font-mono text-sm leading-relaxed"
               />
