@@ -1,8 +1,8 @@
 // 前端呼叫 /api/* 的小工具：統一帶通行碼、統一處理錯誤訊息。
 
-import type { Meeting, MeetingInput, MeetingSummary } from "./db";
+import type { Meeting, MeetingInput, MeetingOutput, MeetingSummary } from "./db";
 
-export type { Meeting, MeetingInput, MeetingSummary };
+export type { Meeting, MeetingInput, MeetingOutput, MeetingSummary };
 
 export async function apiError(res: Response): Promise<string> {
   const data = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -37,4 +37,15 @@ export const meetingsApi = {
     }).then((r) => r.meeting),
   remove: (passcode: string, id: string) =>
     call<{ ok: true }>(passcode, `/api/meetings/${id}`, { method: "DELETE" }),
+  saveOutput: (passcode: string, id: string, kind: string, variant: string, content: string) =>
+    call<{ output: MeetingOutput }>(passcode, `/api/meetings/${id}/outputs`, {
+      method: "PUT",
+      body: JSON.stringify({ kind, variant, content }),
+    }).then((r) => r.output),
+  removeOutput: (passcode: string, id: string, kind: string, variant: string) =>
+    call<{ ok: true }>(
+      passcode,
+      `/api/meetings/${id}/outputs?kind=${encodeURIComponent(kind)}&variant=${encodeURIComponent(variant)}`,
+      { method: "DELETE" },
+    ),
 };

@@ -19,7 +19,21 @@ export interface Meeting extends Omit<MeetingSummary, "has_minutes"> {
   notes: string;
   transcript: string;
   minutes: string;
+  outputs: MeetingOutput[];
 }
+
+/**
+ * 會議的其他產出（翻譯、之後的心智圖等）。
+ * kind 是種類（例如 "translation"），variant 區分同種類的不同版本（例如 "en:transcript"）。
+ */
+export interface MeetingOutput {
+  kind: string;
+  variant: string;
+  content: string;
+  updated_at: string;
+}
+
+export const OUTPUT_KINDS = ["translation"] as const;
 
 /** 可以由前端修改的欄位。 */
 export const EDITABLE_FIELDS = [
@@ -49,6 +63,14 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS meetings (
   updated_at TEXT NOT NULL
 )`;
 const INDEX = "CREATE INDEX IF NOT EXISTS meetings_created_at ON meetings (created_at DESC)";
+const OUTPUTS = `CREATE TABLE IF NOT EXISTS outputs (
+  meeting_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  variant TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (meeting_id, kind, variant)
+)`;
 
 let schemaReady: Promise<void> | null = null;
 
@@ -56,7 +78,9 @@ async function getDb(): Promise<D1Database> {
   const { env } = getCloudflareContext();
   if (!env.DB) throw new Error("找不到 D1 資料庫（wrangler.jsonc 的 DB binding）");
   if (!schemaReady) {
-    schemaReady = env.DB.batch([env.DB.prepare(SCHEMA), env.DB.prepare(INDEX)]).then(() => undefined);
+    schemaReady = env.DB.batch([env.DB.prepare(SCHEMA), env.DB.prepare(INDEX), env.DB.prepare(OUTPUTS)]).then(
+      () => undefined,
+    );
     schemaReady.catch(() => {
       schemaReady = null; // 下次請求再試一次
     });
@@ -94,6 +118,7 @@ export async function listMeetings(query: string): Promise<MeetingSummary[]> {
           `SELECT ${columns} FROM meetings
            WHERE title LIKE ?1 ESCAPE '\\' OR transcript LIKE ?1 ESCAPE '\\'
               OR minutes LIKE ?1 ESCAPE '\\' OR notes LIKE ?1 ESCAPE '\\'
+              OR id IN (SELECT meeting_id FROM outputs WHERE content LIKE ?1 ESCAPE '\\')
            ORDER BY created_at DESC LIMIT 200`,
         )
         .bind(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
@@ -104,7 +129,45 @@ export async function listMeetings(query: string): Promise<MeetingSummary[]> {
 
 export async function getMeeting(id: string): Promise<Meeting | null> {
   const db = await getDb();
-  return db.prepare("SELECT * FROM meetings WHERE id = ?").bind(id).first<Meeting>();
+  const [meeting, outputs] = await db.batch([
+    db.prepare("SELECT * FROM meetings WHERE id = ?").bind(id),
+    db
+      .prepare("SELECT kind, variant, content, updated_at FROM outputs WHERE meeting_id = ? ORDER BY updated_at")
+      .bind(id),
+  ]);
+  const row = meeting.results[0] as Omit<Meeting, "outputs"> | undefined;
+  return row ? { ...row, outputs: outputs.results as MeetingOutput[] } : null;
+}
+
+export async function saveOutput(
+  meetingId: string,
+  kind: string,
+  variant: string,
+  content: string,
+): Promise<MeetingOutput | null> {
+  const db = await getDb();
+  const exists = await db.prepare("SELECT 1 FROM meetings WHERE id = ?").bind(meetingId).first();
+  if (!exists) return null;
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO outputs (meeting_id, kind, variant, content, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (meeting_id, kind, variant) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+      )
+      .bind(meetingId, kind, variant, content, now),
+    db.prepare("UPDATE meetings SET updated_at = ? WHERE id = ?").bind(now, meetingId),
+  ]);
+  return { kind, variant, content, updated_at: now };
+}
+
+export async function deleteOutput(meetingId: string, kind: string, variant: string): Promise<boolean> {
+  const db = await getDb();
+  const r = await db
+    .prepare("DELETE FROM outputs WHERE meeting_id = ? AND kind = ? AND variant = ?")
+    .bind(meetingId, kind, variant)
+    .run();
+  return (r.meta.changes ?? 0) > 0;
 }
 
 export async function createMeeting(input: MeetingInput): Promise<Meeting> {
@@ -136,6 +199,9 @@ export async function updateMeeting(id: string, input: MeetingInput): Promise<Me
 
 export async function deleteMeeting(id: string): Promise<boolean> {
   const db = await getDb();
-  const result = await db.prepare("DELETE FROM meetings WHERE id = ?").bind(id).run();
+  const [result] = await db.batch([
+    db.prepare("DELETE FROM meetings WHERE id = ?").bind(id),
+    db.prepare("DELETE FROM outputs WHERE meeting_id = ?").bind(id),
+  ]);
   return (result.meta.changes ?? 0) > 0;
 }

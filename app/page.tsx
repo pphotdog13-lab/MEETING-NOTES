@@ -3,12 +3,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import HistoryPanel from "@/components/HistoryPanel";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
 import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
-import { apiError, meetingsApi, type Meeting, type MeetingInput } from "@/lib/client-api";
+import { apiError, meetingsApi, type Meeting, type MeetingInput, type MeetingOutput } from "@/lib/client-api";
 import { buildClipboardPrompt } from "@/lib/minutes-prompt";
+import {
+  buildTranslatePrompt,
+  parseTranslationVariant,
+  TRANSLATE_LANGUAGES,
+  TRANSLATE_SOURCES,
+  translationLabel,
+  translationVariant,
+  type TranslateLanguage,
+  type TranslateSource,
+} from "@/lib/translate-prompt";
 
 type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "done";
 type InputMode = "upload" | "record";
@@ -92,10 +103,12 @@ export default function Home() {
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("none");
   const [historyKey, setHistoryKey] = useState(0);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
-  const [manualCopyText, setManualCopyText] = useState("");
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [pasteText, setPasteText] = useState("");
+  const [handoff, setHandoff] = useState<HandoffTask | null>(null);
+  const [outputs, setOutputs] = useState<MeetingOutput[]>([]);
+  // 結果區顯示哪一個分頁："minutes" 或 "translation:<variant>"
+  const [activeTab, setActiveTab] = useState("minutes");
+  const [translateLang, setTranslateLang] = useState<TranslateLanguage>("en");
+  const [translateSource, setTranslateSource] = useState<TranslateSource>("transcript");
   const [mode, setMode] = useState<InputMode>("upload");
   const [livePending, setLivePending] = useState(0);
   const [fromHistory, setFromHistory] = useState(false);
@@ -203,7 +216,9 @@ export default function Home() {
     setSaveState("none");
     setFromHistory(false);
     setFullAudio(null);
-    resetClaudeHandoff();
+    setHandoff(null);
+    setOutputs([]);
+    setActiveTab("minutes");
     if (inputRef.current) inputRef.current.value = "";
   }
 
@@ -214,12 +229,6 @@ export default function Home() {
     setRecorderKey((k) => k + 1);
   }
 
-  function resetClaudeHandoff() {
-    setCopyState("idle");
-    setManualCopyText("");
-    setPasteOpen(false);
-    setPasteText("");
-  }
 
   async function openMeeting(id: string) {
     if (busy || id === currentId) return;
@@ -239,10 +248,12 @@ export default function Home() {
       setLanguage(m.language || "zh");
       setTranscript(m.transcript);
       setMinutes(m.minutes);
+      setOutputs(m.outputs ?? []);
+      setActiveTab(m.minutes || !m.outputs?.length ? "minutes" : `${m.outputs[0].kind}:${m.outputs[0].variant}`);
       setError("");
       setStage(m.minutes ? "done" : m.transcript ? "transcribed" : "idle");
       setSaveState("saved");
-      resetClaudeHandoff();
+      setHandoff(null);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
       setError((err as Error).message);
@@ -475,32 +486,72 @@ export default function Home() {
     await saveNow({ minutes: text, title: newTitle, transcript, notes, meeting_date: date });
   }
 
-  // ---- 用 Claude 訂閱整理：複製到 claude.ai，再把結果貼回來 ----
+  // ---- 交給 Claude（訂閱）：複製到 claude.ai，再把結果貼回來 ----
 
-  async function copyForClaude() {
-    const text = buildClipboardPrompt({ transcript, date, notes });
-    setPasteOpen(true);
+  async function startMinutesHandoff() {
+    const prompt = buildClipboardPrompt({ transcript, date, notes });
+    const copied = await copyText(prompt);
+    setHandoff({
+      key: "minutes",
+      title: "交給 Claude 整理會議紀錄",
+      prompt,
+      copied,
+      saveLabel: "儲存會議紀錄",
+      placeholder: "把 Claude 產生的會議紀錄貼在這裡",
+    });
+  }
+
+  async function startTranslateHandoff(lang = translateLang, source = translateSource) {
+    const text = source === "minutes" ? minutes : transcript;
+    if (!text.trim()) return;
+    const variant = translationVariant(lang, source);
+    const prompt = buildTranslatePrompt({ lang, source, text });
+    const copied = await copyText(prompt);
+    setHandoff({
+      key: `translation:${variant}`,
+      title: `交給 Claude 翻譯（${translationLabel(variant)}）`,
+      prompt,
+      copied,
+      saveLabel: "儲存翻譯",
+      placeholder: "把 Claude 翻譯好的內容貼在這裡",
+    });
+  }
+
+  async function saveHandoff(text: string) {
+    if (!handoff || !text) return;
+    setError("");
+    if (handoff.key === "minutes") {
+      setMinutes(text);
+      setStage("done");
+      setActiveTab("minutes");
+      setHandoff(null);
+      await saveMinutes(text);
+      return;
+    }
+    const [kind, variant] = [handoff.key.split(":")[0], handoff.key.slice(handoff.key.indexOf(":") + 1)];
+    // 翻譯要掛在一筆會議底下；理論上轉完逐字稿就存過了，保險起見沒有 id 就先存。
+    const id = idRef.current ?? (await saveNow({ title, meeting_date: date, notes, transcript, language }));
+    if (!id) return;
     try {
-      await navigator.clipboard.writeText(text);
-      setCopyState("copied");
-      setManualCopyText("");
-    } catch {
-      // 瀏覽器不允許自動複製時，顯示文字讓使用者自己全選複製。
-      setCopyState("manual");
-      setManualCopyText(text);
+      const output = await meetingsApi.saveOutput(passcode, id, kind, variant, text);
+      setOutputs((list) => [...list.filter((o) => !(o.kind === kind && o.variant === variant)), output]);
+      setActiveTab(handoff.key);
+      setHandoff(null);
+      setHistoryKey((k) => k + 1);
+    } catch (err) {
+      setError(`存檔失敗：${(err as Error).message}`);
     }
   }
 
-  async function savePasted() {
-    const text = pasteText.trim();
-    if (!text) return;
-    setError("");
-    setMinutes(text);
-    setStage("done");
-    setPasteOpen(false);
-    setPasteText("");
-    setCopyState("idle");
-    await saveMinutes(text);
+  async function removeOutput(o: MeetingOutput) {
+    if (!idRef.current || !confirm(`刪除「${translationLabel(o.variant)}」翻譯？`)) return;
+    try {
+      await meetingsApi.removeOutput(passcode, idRef.current, o.kind, o.variant);
+      setOutputs((list) => list.filter((x) => x !== o));
+      setActiveTab("minutes");
+    } catch (err) {
+      setError((err as Error).message);
+    }
   }
 
   const baseName = (title || fileName.replace(/\.[^.]+$/, "") || "meeting").replace(/[\\/:*?"<>|]/g, "_");
@@ -723,7 +774,7 @@ export default function Home() {
                 </button>
               )}
               <button
-                onClick={copyForClaude}
+                onClick={startMinutesHandoff}
                 disabled={!transcript.trim() || busy}
                 className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
               >
@@ -772,6 +823,43 @@ export default function Home() {
             {livePending > 0 && (
               <p className="text-sm text-muted">語音辨識中…（還有 {livePending} 段在處理）</p>
             )}
+            {transcript.trim() && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4 text-sm">
+                <span className="font-medium">3. 翻譯</span>
+                <select
+                  value={translateLang}
+                  onChange={(e) => setTranslateLang(e.target.value as TranslateLanguage)}
+                  aria-label="翻譯成"
+                  className="rounded-md border border-border bg-background px-2 py-1.5"
+                >
+                  {TRANSLATE_LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      翻成 {l.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={translateSource}
+                  onChange={(e) => setTranslateSource(e.target.value as TranslateSource)}
+                  aria-label="翻譯內容"
+                  className="rounded-md border border-border bg-background px-2 py-1.5"
+                >
+                  {TRANSLATE_SOURCES.map((src) => (
+                    <option key={src.code} value={src.code} disabled={src.code === "minutes" && !minutes}>
+                      {src.label}
+                      {src.code === "minutes" && !minutes ? "（還沒有）" : ""}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={() => startTranslateHandoff()}
+                  disabled={busy || (translateSource === "minutes" && !minutes)}
+                  className="rounded-md border border-border px-3 py-1.5 disabled:opacity-40"
+                >
+                  複製給 Claude 翻譯
+                </button>
+              </div>
+            )}
             {error && <p className="text-sm text-danger">{error}</p>}
           </section>
 
@@ -808,91 +896,115 @@ export default function Home() {
             </section>
           )}
 
-          {transcript && pasteOpen && (
-            <section className="mt-6 rounded-xl border-2 border-accent bg-surface p-5">
-              <h2 className="mb-2 font-semibold">交給 Claude 整理</h2>
-              {copyState === "copied" && (
-                <p className="mb-3 text-sm text-accent">✓ 已複製「整理指示 + 逐字稿」</p>
-              )}
-              <ol className="mb-3 list-decimal space-y-1 pl-5 text-sm leading-relaxed">
-                <li>
-                  開啟{" "}
-                  <a href="https://claude.ai/new" target="_blank" rel="noreferrer" className="text-accent underline">
-                    claude.ai 新對話
-                  </a>
-                  ，按 Ctrl+V 貼上後送出。
-                </li>
-                <li>Claude 回覆完，按回覆下方的「複製」按鈕。</li>
-                <li>貼到下面的框裡，按「儲存會議紀錄」。</li>
-              </ol>
-              {copyState === "manual" && (
-                <label className="mb-3 block text-sm">
-                  <span className="mb-1 block text-danger">
-                    瀏覽器不允許自動複製，請點進框內按 Ctrl+A 全選、Ctrl+C 複製：
-                  </span>
-                  <textarea
-                    readOnly
-                    value={manualCopyText}
-                    onFocus={(e) => e.currentTarget.select()}
-                    rows={4}
-                    className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs"
-                  />
-                </label>
-              )}
-              <textarea
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-                placeholder="把 Claude 產生的會議紀錄貼在這裡"
-                rows={8}
-                className="w-full rounded-md border border-border bg-background p-3 text-sm leading-relaxed"
-              />
-              <div className="mt-3 flex flex-wrap gap-3">
-                <button
-                  onClick={savePasted}
-                  disabled={!pasteText.trim()}
-                  className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
-                >
-                  儲存會議紀錄
-                </button>
-                <button onClick={copyForClaude} className="rounded-md border border-border px-4 py-2">
-                  再複製一次
-                </button>
-                <button onClick={resetClaudeHandoff} className="rounded-md border border-border px-4 py-2">
-                  取消
-                </button>
-              </div>
-            </section>
+          {handoff && (
+            <ClaudeHandoff key={handoff.key} task={handoff} onSave={saveHandoff} onClose={() => setHandoff(null)} />
           )}
 
-          {minutes && (
+          {(minutes || outputs.length > 0) && (
             <section className="mt-6 rounded-xl border border-border bg-surface p-5">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <h2 className="font-semibold">會議紀錄</h2>
-                <div className="flex flex-wrap justify-end gap-2">
+              <div className="mb-4 flex flex-wrap gap-1 border-b border-border" role="tablist">
+                {[
+                  ...(minutes ? [{ key: "minutes", label: "會議紀錄" }] : []),
+                  ...outputs.map((o) => ({ key: `${o.kind}:${o.variant}`, label: `翻譯：${translationLabel(o.variant)}` })),
+                ].map((tab) => (
                   <button
-                    onClick={() => setPasteOpen(true)}
-                    className="rounded-md border border-border px-3 py-1 text-sm"
-                    title="貼上 Claude 新產生的版本，取代目前的紀錄"
+                    key={tab.key}
+                    role="tab"
+                    aria-selected={activeTab === tab.key}
+                    onClick={() => setActiveTab(tab.key)}
+                    className={`-mb-px rounded-t-md border-b-2 px-3 py-2 text-sm ${
+                      activeTab === tab.key ? "border-accent font-semibold" : "border-transparent text-muted"
+                    }`}
                   >
-                    貼上新版本
+                    {tab.label}
                   </button>
-                  <button
-                    onClick={() => navigator.clipboard.writeText(minutes)}
-                    className="rounded-md border border-border px-3 py-1 text-sm"
-                  >
-                    複製
-                  </button>
-                  <button
-                    onClick={() => download(`${baseName}-會議紀錄.md`, minutes)}
-                    className="rounded-md border border-border px-3 py-1 text-sm"
-                  >
-                    下載 .md
-                  </button>
-                </div>
+                ))}
               </div>
-              <article className="minutes">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
-              </article>
+
+              {(() => {
+                const output = outputs.find((o) => `${o.kind}:${o.variant}` === activeTab);
+                if (!output && minutes && (activeTab === "minutes" || !outputs.length)) {
+                  return (
+                    <>
+                      <div className="mb-3 flex flex-wrap justify-end gap-2">
+                        <button
+                          onClick={startMinutesHandoff}
+                          disabled={busy}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                          title="再交給 Claude 整理一次，取代目前的紀錄"
+                        >
+                          重新整理
+                        </button>
+                        <button
+                          onClick={() => navigator.clipboard.writeText(minutes)}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                        >
+                          複製
+                        </button>
+                        <button
+                          onClick={() => download(`${baseName}-會議紀錄.md`, minutes)}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                        >
+                          下載 .md
+                        </button>
+                      </div>
+                      <article className="minutes">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
+                      </article>
+                    </>
+                  );
+                }
+                const shown = output ?? outputs[0];
+                if (!shown) return null;
+                const parsed = parseTranslationVariant(shown.variant);
+                const isTranscript = parsed?.source !== "minutes";
+                const label = translationLabel(shown.variant);
+                return (
+                  <>
+                    <div className="mb-3 flex flex-wrap justify-end gap-2">
+                      <button
+                        onClick={() => parsed && startTranslateHandoff(parsed.lang, parsed.source)}
+                        disabled={busy || !parsed || (parsed.source === "minutes" && !minutes)}
+                        className="rounded-md border border-border px-3 py-1 text-sm disabled:opacity-40"
+                        title="再交給 Claude 翻譯一次（例如逐字稿改過之後），取代目前的翻譯"
+                      >
+                        重新翻譯
+                      </button>
+                      <button
+                        onClick={() => navigator.clipboard.writeText(shown.content)}
+                        className="rounded-md border border-border px-3 py-1 text-sm"
+                      >
+                        複製
+                      </button>
+                      <button
+                        onClick={() =>
+                          download(
+                            `${baseName}-翻譯-${label.replace("・", "-")}.${isTranscript ? "txt" : "md"}`,
+                            shown.content,
+                            isTranscript ? "text/plain" : "text/markdown",
+                          )
+                        }
+                        className="rounded-md border border-border px-3 py-1 text-sm"
+                      >
+                        下載
+                      </button>
+                      <button
+                        onClick={() => removeOutput(shown)}
+                        className="rounded-md border border-border px-3 py-1 text-sm text-danger"
+                      >
+                        刪除
+                      </button>
+                    </div>
+                    {isTranscript ? (
+                      <pre className="font-mono text-sm leading-relaxed whitespace-pre-wrap">{shown.content}</pre>
+                    ) : (
+                      <article className="minutes">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{shown.content}</ReactMarkdown>
+                      </article>
+                    )}
+                  </>
+                );
+              })()}
             </section>
           )}
         </div>

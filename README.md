@@ -6,7 +6,8 @@
   - `@cf/openai/whisper-large-v3-turbo`：預設，切成 2 分鐘一段辨識，沒有說話者
   - `@cf/deepgram/nova-3`：標註說話者（測試中）。說話者編號只在同一次請求內一致，所以整場錄音一次送（上限約 95 MB）
 - **直接錄音**：瀏覽器麥克風，每 60 秒送一段給 Whisper（邊錄邊出字）；同時用 MediaRecorder 存一份壓縮錄音，給下載與說話者標註用
-- **會議紀錄**：只用 Claude 訂閱、不用 Anthropic API。按「複製給 Claude 整理」，把整理指示和逐字稿貼到 claude.ai，再把結果貼回來存檔。
+- **會議紀錄、翻譯**：只用 Claude 訂閱、不用 Anthropic API。按「複製給 Claude 整理」或「複製給 Claude 翻譯」，把指示和內容貼到 claude.ai，再把結果貼回來存檔。
+  翻譯支援 English／繁體中文／한국어／日本語，可以翻逐字稿或會議紀錄；結果存在 D1 的 `outputs` 表，與會議一起顯示、搜尋、刪除。
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
