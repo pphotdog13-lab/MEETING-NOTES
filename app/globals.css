@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f7f7f5;
+  --surface: #ffffff;
+  --foreground: #1c1c1a;
+  --muted: #6b6b66;
+  --border: #e3e3de;
+  --accent: #2f5d50;
+  --accent-fg: #ffffff;
+  --danger: #b42318;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121211;
+    --surface: #1c1c1a;
+    --foreground: #ededea;
+    --muted: #a3a39d;
+    --border: #33332f;
+    --accent: #7fb8a4;
+    --accent-fg: #0f1f1a;
+    --danger: #f97066;
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-danger: var(--danger);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang TC", "Microsoft JhengHei",
+    "Noto Sans TC", sans-serif;
+}
+
+/* 會議紀錄 Markdown 排版 */
+.minutes h1 { font-size: 1.5rem; font-weight: 700; margin: 0 0 0.75rem; }
+.minutes h2 { font-size: 1.15rem; font-weight: 700; margin: 1.5rem 0 0.5rem; padding-bottom: 0.25rem; border-bottom: 1px solid var(--border); }
+.minutes h3 { font-size: 1rem; font-weight: 600; margin: 1rem 0 0.25rem; }
+.minutes p { margin: 0.5rem 0; line-height: 1.75; }
+.minutes ul, .minutes ol { margin: 0.25rem 0 0.75rem; padding-left: 1.5rem; line-height: 1.75; }
+.minutes ul { list-style: disc; }
+.minutes ol { list-style: decimal; }
+.minutes table { width: 100%; border-collapse: collapse; margin: 0.5rem 0; font-size: 0.95rem; }
+.minutes th, .minutes td { border: 1px solid var(--border); padding: 0.4rem 0.6rem; text-align: left; vertical-align: top; }
+.minutes th { background: var(--background); font-weight: 600; }
+.minutes strong { font-weight: 600; }

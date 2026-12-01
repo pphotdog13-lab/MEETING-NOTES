@@ -1,0 +1,42 @@
+# 會議紀錄（meeting-notes）
+
+把錄音筆的錄音檔轉成逐字稿，再用 Claude 整理成會議紀錄（摘要、討論重點、決議、待辦事項）。
+
+- **語音轉文字**：Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo`（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
+- **會議紀錄**：Anthropic Claude（`claude-opus-5-5`）
+- **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
+
+## 錄音筆檔案格式
+
+錄音筆（PNote）D 槽裡的 `.opus` 不是標準 Ogg Opus，而是一串裸的 Opus 封包：
+每包固定 40 bytes（code 3 + padding）、16 kHz 單聲道、每包 20 ms。
+`lib/device-opus.ts` 會把它包成標準 Ogg Opus，瀏覽器再解碼、切成 2 分鐘一段的 16 kHz WAV，逐段送去辨識。
+mp3 / m4a / wav 等一般音檔也可以直接上傳。
+
+## 部署到 Cloudflare
+
+1. Cloudflare 後台 → **Workers & Pages → Create → Import a repository**，選這個 repo。
+   - Build command：`npx opennextjs-cloudflare build`
+   - Deploy command：`npx wrangler deploy`
+2. 部署完成後，到 **Settings → Variables and Secrets** 加上（都選 Secret）：
+
+   | 名稱 | 用途 |
+   |---|---|
+   | `ANTHROPIC_API_KEY` | Anthropic API key（console.anthropic.com 申請） |
+   | `APP_PASSCODE` | 網頁通行碼，自己設一組，避免陌生人用掉你的額度 |
+
+3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。
+
+`wrangler.jsonc` 裡的 `"keep_vars": true` 不要拿掉，否則每次部署都會清掉後台設定的密鑰。
+
+## 本機開發
+
+```bash
+npm install
+npx wrangler login        # Workers AI 需要登入 Cloudflare
+echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .dev.vars
+echo 'APP_PASSCODE=test' >> .dev.vars
+npm run dev
+```
+
+部署前的檢查：`npx opennextjs-cloudflare build`

@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "meeting-notes",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-05-01",
+  // keep_vars：預設的 wrangler deploy 每次都會清掉在 Cloudflare 後台設定的變數與密鑰。
+  // ANTHROPIC_API_KEY / APP_PASSCODE 是在後台設定的，一定要保留這行。
+  "keep_vars": true,
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "binding": "ASSETS",
+    "directory": ".open-next/assets"
+  },
+  // Cloudflare Workers AI（語音轉文字用 Whisper），費用記在這個 Cloudflare 帳號。
+  "ai": {
+    "binding": "AI"
+  },
+  "observability": {
+    "enabled": true
+  }
+}
