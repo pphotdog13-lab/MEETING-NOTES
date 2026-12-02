@@ -37,7 +37,9 @@ export async function prepareAudio(file: File): Promise<PreparedAudio> {
       async *chunks() {
         // 用 WebAssembly 版的 libopus 直接解碼成 16 kHz，不依賴瀏覽器本身支不支援 Opus
         // （iPhone / iPad 的 Safari 也能用）。只在用到時才載入。
-        const { OpusDecoder } = await import("opus-decoder");
+        const { OpusDecoder } = await import("opus-decoder").catch((err) => {
+          throw staleBuildError(err);
+        });
         const decoder = new OpusDecoder({ channels: 1, sampleRate: TARGET_SAMPLE_RATE, preSkip: 0 });
         await decoder.ready;
         try {
@@ -161,4 +163,16 @@ export async function audioForDiarize(file: Blob, name = ""): Promise<Blob> {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   const type = file.type.startsWith("audio/") || file.type.startsWith("video/") ? file.type : AUDIO_TYPES[ext];
   return new Blob([bytes.buffer as ArrayBuffer], { type: (type ?? "audio/mpeg").split(";")[0] });
+}
+
+/**
+ * 網站重新部署後，還開著的舊頁面要載入的程式檔已經不存在（Failed to load chunk）。
+ * 換成看得懂的訊息，請使用者重新整理。
+ */
+export function staleBuildError(err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/chunk|dynamically imported module|Importing a module script failed/i.test(msg)) {
+    return new Error("網站剛更新過，請重新整理頁面（電腦按 Ctrl+F5，手機下拉重新整理）後再試一次。");
+  }
+  return err instanceof Error ? err : new Error(msg);
 }

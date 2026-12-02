@@ -89,6 +89,13 @@ const JOBS = `CREATE TABLE IF NOT EXISTS jobs (
 )`;
 const JOBS_INDEX = "CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, created_at)";
 const META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+// 唯讀分享連結（lib/shares.ts）：一場會議最多一個有效連結。
+const SHARES = `CREATE TABLE IF NOT EXISTS shares (
+  token TEXT PRIMARY KEY,
+  meeting_id TEXT NOT NULL UNIQUE,
+  include_transcript INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+)`;
 
 let schemaReady: Promise<void> | null = null;
 
@@ -97,7 +104,7 @@ export async function getDb(): Promise<D1Database> {
   if (!env.DB) throw new Error("找不到 D1 資料庫（wrangler.jsonc 的 DB binding）");
   if (!schemaReady) {
     schemaReady = env.DB.batch(
-      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META].map((sql) => env.DB.prepare(sql)),
+      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES].map((sql) => env.DB.prepare(sql)),
     ).then(() => undefined);
     schemaReady.catch(() => {
       schemaReady = null; // 下次請求再試一次
@@ -221,6 +228,7 @@ export async function deleteMeeting(id: string): Promise<boolean> {
     db.prepare("DELETE FROM meetings WHERE id = ?").bind(id),
     db.prepare("DELETE FROM outputs WHERE meeting_id = ?").bind(id),
     db.prepare("DELETE FROM jobs WHERE meeting_id = ?").bind(id),
+    db.prepare("DELETE FROM shares WHERE meeting_id = ?").bind(id),
   ]);
   return (result.meta.changes ?? 0) > 0;
 }

@@ -11,6 +11,16 @@
 - **歷史紀錄**：Cloudflare D1（逐字稿、會議紀錄、標題、日期；錄音檔本身不存）
 - **部署**：Cloudflare Workers，透過 `@opennextjs/cloudflare`
 
+## 功能一覽
+
+- 上傳錄音檔（錄音筆 .opus、mp3、m4a…）或直接用麥克風錄音（每 60 秒邊錄邊轉）
+- 說話者標註（Nova-3）與改名、⭐ 重點標記（含錄音中「標記這一刻」）
+- 會議紀錄模板：一般會議／業務拜訪／Seminar；翻譯（English／繁中／한국어／日本語）；心智圖
+- 會議紀錄下方「加到 Google 日曆」：會議、下次會議、每項待辦（或下載 .ics）
+- 匯出：.md、Word（.docx）、列印／PDF；心智圖可下載 SVG
+- 唯讀分享連結 `/share/{token}`：不用通行碼即可檢視，可選是否含逐字稿，隨時停止分享
+- 歷史紀錄：自動存檔、搜尋（含翻譯內容）、重新開啟
+
 ## homeserver 自動處理（Claude 訂閱）
 
 家裡 homeserver 上的 [claude-proxy](https://github.com/pphotdog13-lab/claude-proxy) 會定時來領工作，用 Claude 訂閱（Agent SDK + OAuth，不用 API key）

@@ -2,8 +2,9 @@
 
 import type { Meeting, MeetingInput, MeetingOutput, MeetingSummary } from "./db";
 import type { JobKind, JobRow } from "./jobs";
+import type { ShareInfo } from "./shares";
 
-export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary };
+export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary, ShareInfo };
 
 export async function apiError(res: Response): Promise<string> {
   const data = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -62,4 +63,13 @@ export const meetingsApi = {
     }),
   config: (passcode: string) =>
     call<{ homeserver: { enabled: boolean; lastSeenAt: number | null } }>(passcode, "/api/config"),
+  getShare: (passcode: string, id: string) =>
+    call<{ share: ShareInfo | null }>(passcode, `/api/meetings/${id}/share`).then((r) => r.share),
+  share: (passcode: string, id: string, includeTranscript: boolean) =>
+    call<{ share: ShareInfo }>(passcode, `/api/meetings/${id}/share`, {
+      method: "POST",
+      body: JSON.stringify({ includeTranscript }),
+    }).then((r) => r.share),
+  unshare: (passcode: string, id: string) =>
+    call<{ ok: true }>(passcode, `/api/meetings/${id}/share`, { method: "DELETE" }),
 };

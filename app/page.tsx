@@ -8,10 +8,11 @@ import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHa
 import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
 import MindMap from "@/components/MindMap";
+import SharePanel from "@/components/SharePanel";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
 import TranscriptEditor from "@/components/TranscriptEditor";
-import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio } from "@/lib/audio-prep";
+import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio, staleBuildError } from "@/lib/audio-prep";
 import {
   apiError,
   meetingsApi,
@@ -25,6 +26,8 @@ import { applyMarks } from "@/lib/highlights";
 import { buildMindmapPrompt } from "@/lib/mindmap-prompt";
 import { buildMinutesPrompt, MINUTES_TEMPLATES, type MinutesTemplate } from "@/lib/minutes-prompt";
 import { outputLabel } from "@/lib/outputs";
+import { saveBlob, saveText } from "@/lib/download";
+import { openPrintView } from "@/lib/print";
 import {
   buildTranslatePrompt,
   parseTranslationVariant,
@@ -93,12 +96,7 @@ function nowLabel(): string {
 }
 
 function download(filename: string, text: string, type = "text/markdown") {
-  const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+  saveText(text, filename, type);
 }
 
 export default function Home() {
@@ -141,6 +139,7 @@ export default function Home() {
   const [fullAudio, setFullAudio] = useState<Blob | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const minutesRef = useRef<HTMLElement>(null);
   const pendingSave = useRef<MeetingInput>({});
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 目前會議的 id。錄音時的非同步流程會讀到舊的 state，所以另外用 ref 保存最新值。
@@ -708,6 +707,25 @@ export default function Home() {
     }
   }
 
+  // ---- 匯出 ----
+
+  async function downloadWord() {
+    try {
+      const { markdownToDocx } = await import("@/lib/export-docx").catch((err) => {
+        throw staleBuildError(err);
+      });
+      saveBlob(await markdownToDocx(minutes, title || "會議紀錄"), `${baseName}-會議紀錄.docx`);
+    } catch (err) {
+      setError(`Word 匯出失敗：${(err as Error).message}`);
+    }
+  }
+
+  function printMinutes() {
+    const html = minutesRef.current?.innerHTML ?? "";
+    const meta = [date, duration > 0 ? formatTimestamp(duration) : ""].filter(Boolean).join(" · ");
+    if (!openPrintView(title || "會議紀錄", html, meta)) setError("瀏覽器擋住了新分頁，請允許這個網站開啟彈出式視窗。");
+  }
+
   async function removeOutput(o: MeetingOutput) {
     if (!idRef.current || !confirm(`刪除「${outputLabel(o)}」？`)) return;
     try {
@@ -1091,6 +1109,11 @@ export default function Home() {
                 <JobList jobs={jobs} now={clock} onCancel={cancelJob} />
               </div>
             )}
+            {currentId && passcode && (minutes || outputs.length > 0) && (
+              <div className="flex flex-wrap items-center gap-2">
+                <SharePanel key={currentId} passcode={passcode} meetingId={currentId} />
+              </div>
+            )}
             {error && <p className="text-sm text-danger">{error}</p>}
           </section>
 
@@ -1177,8 +1200,14 @@ export default function Home() {
                         >
                           下載 .md
                         </button>
+                        <button onClick={downloadWord} className="rounded-md border border-border px-3 py-1 text-sm">
+                          下載 Word
+                        </button>
+                        <button onClick={printMinutes} className="rounded-md border border-border px-3 py-1 text-sm">
+                          列印／PDF
+                        </button>
                       </div>
-                      <article className="minutes">
+                      <article className="minutes" ref={minutesRef}>
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
                       </article>
                       <CalendarPanel minutes={minutes} meetingTitle={title} meetingDate={date} fileBaseName={baseName} />

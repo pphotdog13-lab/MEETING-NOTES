@@ -12,8 +12,12 @@
     "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts"
   },
   "dependencies": {
+    "docx": "^9.16.2",
     "markmap-lib": "^0.18.13",
     "markmap-view": "^0.18.13",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "micromark-extension-gfm": "^3.0.0",
     "next": "16.4.6",
     "opus-decoder": "^0.7.12",
     "react": "19.3.0",

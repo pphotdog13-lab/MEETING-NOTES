@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { staleBuildError } from "@/lib/audio-prep";
+import { saveBlob } from "@/lib/download";
 
 // 用 markmap 把 Markdown 大綱畫成心智圖：可拖曳、縮放，點節點可展開／收合。
 // 只在瀏覽器載入（markmap 依賴 DOM），而且用不含外掛的版本，避免打包數學公式等用不到的套件。
@@ -31,7 +33,7 @@ export default function MindMap({ markdown, fileBaseName }: Props) {
         mmRef.current = mm;
         setError("");
       } catch (err) {
-        if (!cancelled) setError(`心智圖畫不出來：${(err as Error).message}`);
+        if (!cancelled) setError(`心智圖畫不出來：${staleBuildError(err).message}`);
       }
     })();
     return () => {
@@ -51,13 +53,7 @@ export default function MindMap({ markdown, fileBaseName }: Props) {
     clone.setAttribute("height", String(Math.round(height)));
     // 下載的圖用白底黑字，在任何看圖軟體都看得清楚。
     clone.setAttribute("style", "background:#ffffff;color:#1c1c1a;--markmap-text-color:#1c1c1a");
-    const blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${fileBaseName}-心智圖.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
+    saveBlob(new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml" }), `${fileBaseName}-心智圖.svg`);
   }
 
   return (

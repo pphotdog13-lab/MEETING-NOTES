@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { buildIcs, extractCalendarItems, googleCalendarUrl, summaryText, type EventInput } from "@/lib/calendar";
+import { saveText } from "@/lib/download";
 
 // 會議紀錄底下的「加到 Google 日曆」：這場會議、下次會議、每一項待辦。
 // 用 Google 日曆的「新增活動」連結，不需要授權，打開後自己按儲存。
@@ -45,12 +46,7 @@ export default function CalendarPanel({ minutes, meetingTitle, meetingDate, file
   const ready = events.filter((e) => e.event).map((e) => e.event!);
 
   function downloadIcs() {
-    const url = URL.createObjectURL(new Blob([buildIcs(ready)], { type: "text/calendar;charset=utf-8" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${fileBaseName}-行事曆.ics`;
-    a.click();
-    URL.revokeObjectURL(url);
+    saveText(buildIcs(ready), `${fileBaseName}-行事曆.ics`, "text/calendar");
   }
 
   return (
