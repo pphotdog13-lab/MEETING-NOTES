@@ -370,6 +370,7 @@ export default function Home() {
     form.append("audio", wav, "chunk.wav");
     form.append("language", language);
     form.append("context", context);
+    form.append("vocab", notes);
     form.append("offset", String(startSeconds));
     const res = await fetch("/api/transcribe", {
       method: "POST",
@@ -986,14 +987,14 @@ export default function Home() {
                 />
               </label>
               <label className="block text-sm">
-                <span className="mb-1 block text-muted">補充說明（選填：與會者、會議背景）</span>
+                <span className="mb-1 block text-muted">補充說明（選填：與會者、地名、專有名詞，也會幫助語音辨識）</span>
                 <input
                   value={notes}
                   onChange={(e) => {
                     setNotes(e.target.value);
                     scheduleSave({ notes: e.target.value });
                   }}
-                  placeholder="例如：與會者 Amy、Ben；Q1 行銷預算檢討"
+                  placeholder="例如：Amy、Ben；首都機場、桃園機場、長榮航空"
                   className="w-full rounded-md border border-border bg-background px-3 py-2"
                 />
               </label>

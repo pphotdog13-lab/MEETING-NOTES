@@ -25,7 +25,9 @@ export async function POST(request: Request) {
     return Response.json({ error: "單段音訊太大" }, { status: 413 });
   }
   const language = String(form.get("language") ?? "zh");
-  const context = String(form.get("context") ?? "").slice(-200);
+  const context = String(form.get("context") ?? "").slice(-150);
+  // 使用者在「補充說明」寫的人名、地名、專有名詞：放進提示，讓 Whisper 優先往這些詞辨識。
+  const vocab = String(form.get("vocab") ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
   const offset = Number(form.get("offset") ?? 0) || 0;
 
   const { env } = getCloudflareContext();
@@ -36,7 +38,7 @@ export async function POST(request: Request) {
       task: "transcribe",
       ...(language === "auto" ? {} : { language }),
       vad_filter: true,
-      initial_prompt: context ? `${BASE_PROMPT}\n${context}` : BASE_PROMPT,
+      initial_prompt: [BASE_PROMPT, vocab && `這次會提到：${vocab}。`, context].filter(Boolean).join("\n"),
     });
   } catch (err) {
     console.error("whisper failed", err);
