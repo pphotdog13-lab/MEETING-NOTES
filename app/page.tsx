@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import CalendarPanel from "@/components/CalendarPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
@@ -20,7 +21,7 @@ import {
   type MeetingOutput,
 } from "@/lib/client-api";
 import { applyMarks } from "@/lib/highlights";
-import { buildClipboardPrompt } from "@/lib/minutes-prompt";
+import { buildMinutesPrompt, MINUTES_TEMPLATES, type MinutesTemplate } from "@/lib/minutes-prompt";
 import {
   buildTranslatePrompt,
   parseTranslationVariant,
@@ -45,6 +46,7 @@ interface Segment {
 
 const PASSCODE_KEY = "meeting-notes:passcode";
 const ENGINE_KEY = "meeting-notes:engine";
+const TEMPLATE_KEY = "meeting-notes:template";
 const AUTOSAVE_MS = 1200;
 
 function readStored(key: string): string {
@@ -120,6 +122,7 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState("minutes");
   const [translateLang, setTranslateLang] = useState<TranslateLanguage>("en");
   const [translateSource, setTranslateSource] = useState<TranslateSource>("transcript");
+  const [template, setTemplate] = useState<MinutesTemplate>("general");
   const [homeserver, setHomeserver] = useState<{ enabled: boolean; lastSeenAt: number | null }>({
     enabled: false,
     lastSeenAt: null,
@@ -148,6 +151,8 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage 只能在瀏覽器端讀
     if (stored) setPasscode(stored);
     if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
+    const storedTemplate = readStored(TEMPLATE_KEY);
+    if (MINUTES_TEMPLATES.some((t) => t.id === storedTemplate)) setTemplate(storedTemplate as MinutesTemplate);
   }, []);
 
   // 給「幾分鐘前／後」之類的顯示用的時間，每 15 秒更新。
@@ -576,11 +581,11 @@ export default function Home() {
   // ---- 交給 Claude（訂閱）：複製到 claude.ai，再把結果貼回來 ----
 
   async function startMinutesHandoff() {
-    const prompt = buildClipboardPrompt({ transcript, date, notes });
+    const prompt = buildMinutesPrompt({ transcript, date, notes, template });
     const copied = await copyText(prompt);
     setHandoff({
       key: "minutes",
-      title: "交給 Claude 整理會議紀錄",
+      title: `交給 Claude 整理會議紀錄（${MINUTES_TEMPLATES.find((t) => t.id === template)?.label}）`,
       prompt,
       copied,
       saveLabel: "儲存會議紀錄",
@@ -645,7 +650,7 @@ export default function Home() {
   }
 
   function startMinutesJob() {
-    void startJob("minutes", "", buildClipboardPrompt({ transcript, date, notes }));
+    void startJob("minutes", "", buildMinutesPrompt({ transcript, date, notes, template }));
   }
 
   function startTranslateJob(lang = translateLang, source = translateSource) {
@@ -914,6 +919,24 @@ export default function Home() {
                   1. 轉成逐字稿
                 </button>
               )}
+              {transcript.trim() && (
+                <select
+                  value={template}
+                  onChange={(e) => {
+                    setTemplate(e.target.value as MinutesTemplate);
+                    writeStored(TEMPLATE_KEY, e.target.value);
+                  }}
+                  aria-label="紀錄模板"
+                  title="會議紀錄的格式"
+                  className="rounded-md border border-border bg-background px-2 py-2 text-sm"
+                >
+                  {MINUTES_TEMPLATES.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 onClick={startMinutesHandoff}
                 disabled={!transcript.trim() || busy}
@@ -1114,6 +1137,7 @@ export default function Home() {
                       <article className="minutes">
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{minutes}</ReactMarkdown>
                       </article>
+                      <CalendarPanel minutes={minutes} meetingTitle={title} meetingDate={date} fileBaseName={baseName} />
                     </>
                   );
                 }
