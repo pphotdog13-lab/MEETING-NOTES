@@ -6,7 +6,9 @@ import { outputLabel } from "@/lib/outputs";
 // 這場會議交給 homeserver 的工作，以及 homeserver 是否在線。
 
 export function jobLabel(job: Pick<JobRow, "kind" | "variant">): string {
-  return job.kind === "minutes" ? "會議紀錄" : outputLabel(job);
+  if (job.kind === "minutes") return "會議紀錄";
+  if (job.kind === "proofread") return "校正逐字稿";
+  return outputLabel(job);
 }
 
 function span(ms: number): string {

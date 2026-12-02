@@ -1,5 +1,6 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { checkPasscode } from "@/lib/auth";
+import { refineSegments } from "@/lib/segments";
 
 // 單段錄音（16 kHz 單聲道 WAV）→ Cloudflare Workers AI Whisper → 逐字稿。
 // 瀏覽器負責切段，這裡一次只處理一段，避免超過請求大小與執行時間上限。
@@ -45,13 +46,15 @@ export async function POST(request: Request) {
     );
   }
 
-  const segments = (result.segments ?? [])
-    .filter((s) => (s.text ?? "").trim())
-    .map((s) => ({
-      start: offset + (s.start ?? 0),
-      end: offset + (s.end ?? 0),
-      text: (s.text ?? "").trim(),
-    }));
+  // 16 kHz、16-bit、單聲道 WAV：每秒 32000 bytes（扣掉 44 bytes 檔頭）。
+  const duration = Math.max(0, (audio.size - 44) / 32000);
+  const segments = refineSegments({
+    segments: (result.segments ?? []).map((s) => ({ start: s.start ?? 0, end: s.end ?? 0, text: s.text ?? "" })),
+    text: result.text ?? "",
+    vtt: result.vtt,
+    duration,
+    offset,
+  });
 
   return Response.json({ text: result.text?.trim() ?? "", segments });
 }

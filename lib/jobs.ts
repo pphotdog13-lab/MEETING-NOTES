@@ -8,8 +8,8 @@
 import { timingSafeEqual } from "./auth";
 import { getDb, saveOutput } from "./db";
 
-export type JobKind = "minutes" | "translation" | "mindmap";
-export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap"];
+export type JobKind = "minutes" | "translation" | "mindmap" | "proofread";
+export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap", "proofread"];
 export type JobStatus = "pending" | "claimed" | "done" | "error";
 
 export interface JobRow {
@@ -128,6 +128,7 @@ export async function completeJob(jobId: string, output: string): Promise<JobRow
   if (!job) return null;
   const text = stripFence(output);
   if (job.kind === "minutes") await saveMinutesResult(db, job.meeting_id, text);
+  else if (job.kind === "proofread") await saveProofreadResult(db, job.meeting_id, text);
   else await saveOutput(job.meeting_id, job.kind, job.variant, text);
   await db
     .prepare("UPDATE jobs SET status = 'done', error = '', finished_at = ? WHERE id = ?")
@@ -170,6 +171,24 @@ async function saveMinutesResult(db: D1Database, meetingId: string, minutes: str
   await db
     .prepare("UPDATE meetings SET minutes = ?, title = ?, updated_at = ? WHERE id = ?")
     .bind(minutes, title, new Date().toISOString(), meetingId)
+    .run();
+}
+
+/**
+ * 校正後的逐字稿取代目前的逐字稿；第一次校正前，先把原本的版本存成 outputs（kind=original），
+ * 讓使用者可以還原。
+ */
+async function saveProofreadResult(db: D1Database, meetingId: string, transcript: string) {
+  const m = await db.prepare("SELECT transcript FROM meetings WHERE id = ?").bind(meetingId).first<{ transcript: string }>();
+  if (!m) return;
+  const hasOriginal = await db
+    .prepare("SELECT 1 FROM outputs WHERE meeting_id = ? AND kind = 'original'")
+    .bind(meetingId)
+    .first();
+  if (!hasOriginal && m.transcript.trim()) await saveOutput(meetingId, "original", "", m.transcript);
+  await db
+    .prepare("UPDATE meetings SET transcript = ?, updated_at = ? WHERE id = ?")
+    .bind(transcript, new Date().toISOString(), meetingId)
     .run();
 }
 

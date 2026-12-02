@@ -26,6 +26,7 @@ import { applyMarks } from "@/lib/highlights";
 import { buildMindmapPrompt } from "@/lib/mindmap-prompt";
 import { buildMinutesPrompt, MINUTES_TEMPLATES, type MinutesTemplate } from "@/lib/minutes-prompt";
 import { outputLabel } from "@/lib/outputs";
+import { buildProofreadPrompt } from "@/lib/proofread-prompt";
 import { saveBlob, saveText } from "@/lib/download";
 import { openPrintView } from "@/lib/print";
 import {
@@ -624,9 +625,43 @@ export default function Home() {
     });
   }
 
+  async function startProofreadHandoff() {
+    const prompt = buildProofreadPrompt({ transcript, notes });
+    const copied = await copyText(prompt);
+    setHandoff({
+      key: "proofread:",
+      title: "交給 Claude 校正逐字稿",
+      prompt,
+      copied,
+      saveLabel: "用校正後的版本取代逐字稿",
+      placeholder: "把 Claude 校正好的逐字稿貼在這裡",
+    });
+  }
+
+  /** 用校正後的逐字稿取代目前的；第一次校正前先把原本的存成「校正前的逐字稿」。 */
+  async function applyProofread(text: string) {
+    const id = idRef.current ?? (await saveNow({ title, meeting_date: date, notes, transcript, language }));
+    if (!id) return;
+    try {
+      if (!outputs.some((o) => o.kind === "original") && transcript.trim()) {
+        const original = await meetingsApi.saveOutput(passcode, id, "original", "", transcript);
+        setOutputs((list) => [...list, original]);
+      }
+      setTranscript(text);
+      await saveNow({ transcript: text });
+    } catch (err) {
+      setError(`存檔失敗：${(err as Error).message}`);
+    }
+  }
+
   async function saveHandoff(text: string) {
     if (!handoff || !text) return;
     setError("");
+    if (handoff.key === "proofread:") {
+      setHandoff(null);
+      await applyProofread(text);
+      return;
+    }
     if (handoff.key === "minutes") {
       setMinutes(text);
       setStage("done");
@@ -674,6 +709,10 @@ export default function Home() {
     void startJob("translation", translationVariant(lang, source), buildTranslatePrompt({ lang, source, text }));
   }
 
+  function startProofreadJob() {
+    void startJob("proofread", "", buildProofreadPrompt({ transcript, notes }));
+  }
+
   function startMindmapJob() {
     void startJob("mindmap", "", buildMindmapPrompt({ title, transcript, minutes }));
   }
@@ -693,14 +732,15 @@ export default function Home() {
     try {
       const m = await meetingsApi.get(passcode, id);
       if (idRef.current !== id) return;
+      if (finished.some((j) => j.kind === "proofread")) setTranscript(m.transcript);
       if (finished.some((j) => j.kind === "minutes")) {
         setMinutes(m.minutes);
         setTitle(m.title);
         setStage("done");
       }
       setOutputs(m.outputs ?? []);
-      const last = finished[finished.length - 1];
-      setActiveTab(last.kind === "minutes" ? "minutes" : `${last.kind}:${last.variant}`);
+      const last = finished.filter((j) => j.kind !== "proofread").pop();
+      if (last) setActiveTab(last.kind === "minutes" ? "minutes" : `${last.kind}:${last.variant}`);
       setHistoryKey((k) => k + 1);
     } catch {
       /* 使用者可以重新開啟這筆紀錄 */
@@ -1116,12 +1156,22 @@ export default function Home() {
             <section className="mt-6 rounded-xl border border-border bg-surface p-5">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h2 className="font-semibold">逐字稿</h2>
-                <button
-                  onClick={() => download(`${baseName}-逐字稿.txt`, transcript, "text/plain")}
-                  className="rounded-md border border-border px-3 py-1 text-sm"
-                >
-                  下載
-                </button>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    onClick={homeserver.enabled ? startProofreadJob : startProofreadHandoff}
+                    disabled={busy || !transcript.trim()}
+                    className="rounded-md border border-accent px-3 py-1 text-sm text-accent disabled:opacity-40"
+                    title="請 Claude 依上下文修正聽錯的同音字和標點（不改寫內容，原本的版本會保留）"
+                  >
+                    ✨ 校正錯字
+                  </button>
+                  <button
+                    onClick={() => download(`${baseName}-逐字稿.txt`, transcript, "text/plain")}
+                    className="rounded-md border border-border px-3 py-1 text-sm"
+                  >
+                    下載
+                  </button>
+                </div>
               </div>
               <SpeakerNames
                 transcript={transcript}
@@ -1152,7 +1202,11 @@ export default function Home() {
                 {[
                   ...(minutes ? [{ key: "minutes", label: "會議紀錄" }] : []),
                   ...[...outputs]
-                    .sort((a, b) => Number(b.kind === "mindmap") - Number(a.kind === "mindmap"))
+                    .sort(
+                      (a, b) =>
+                        Number(b.kind === "mindmap") - Number(a.kind === "mindmap") ||
+                        Number(a.kind === "original") - Number(b.kind === "original"),
+                    )
                     .map((o) => ({ key: `${o.kind}:${o.variant}`, label: outputLabel(o) })),
                 ].map((tab) => (
                   <button
@@ -1211,6 +1265,39 @@ export default function Home() {
                 }
                 const shown = output ?? outputs[0];
                 if (!shown) return null;
+                if (shown.kind === "original") {
+                  return (
+                    <>
+                      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                        <span className="mr-auto text-xs text-muted">這是第一次「校正錯字」之前的逐字稿。</span>
+                        <button
+                          onClick={async () => {
+                            if (!confirm("用這個校正前的版本取代目前的逐字稿？")) return;
+                            setTranscript(shown.content);
+                            await saveNow({ transcript: shown.content });
+                          }}
+                          disabled={busy}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                        >
+                          還原成這個版本
+                        </button>
+                        <button
+                          onClick={() => download(`${baseName}-逐字稿-校正前.txt`, shown.content, "text/plain")}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                        >
+                          下載
+                        </button>
+                        <button
+                          onClick={() => removeOutput(shown)}
+                          className="rounded-md border border-border px-3 py-1 text-sm text-danger"
+                        >
+                          刪除
+                        </button>
+                      </div>
+                      <pre className="font-mono text-sm leading-relaxed whitespace-pre-wrap">{shown.content}</pre>
+                    </>
+                  );
+                }
                 if (shown.kind === "mindmap") {
                   return (
                     <>
