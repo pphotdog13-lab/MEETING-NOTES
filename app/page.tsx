@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import CalendarPanel from "@/components/CalendarPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
+import DevicePanel from "@/components/DevicePanel";
 import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
 import MindMap from "@/components/MindMap";
@@ -41,7 +42,7 @@ import {
 } from "@/lib/translate-prompt";
 
 type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "done";
-type InputMode = "upload" | "record";
+type InputMode = "upload" | "record" | "device";
 type Engine = "whisper" | "nova3";
 type SaveState = "none" | "saving" | "saved" | "error";
 
@@ -864,7 +865,8 @@ export default function Home() {
                   {(
                     [
                       ["upload", "📁 上傳錄音檔"],
-                      ["record", "🎙 直接錄音"],
+                      ["device", "🔵 錄音筆"],
+                      ["record", "🎙 手機／電腦錄音"],
                     ] as const
                   ).map(([value, label]) => (
                     <button
@@ -881,7 +883,17 @@ export default function Home() {
                     </button>
                   ))}
                 </div>
-                {mode === "record" ? (
+                {mode === "device" ? (
+                  <DevicePanel
+                    key={`device-${recorderKey}`}
+                    disabled={!passcode || (busy && stage !== "recording")}
+                    onStart={onRecordStart}
+                    onChunk={onRecordChunk}
+                    onMark={onRecordMark}
+                    onStop={onRecordStop}
+                    onError={setError}
+                  />
+                ) : mode === "record" ? (
                   <RecorderPanel
                     key={recorderKey}
                     disabled={!passcode || (busy && stage !== "recording")}
