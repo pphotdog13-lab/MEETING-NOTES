@@ -6,16 +6,25 @@
 export const DEVICE_PACKET_BYTES = 40;
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53]; // "OggS"：標準 Ogg 檔不是錄音筆格式
 
-/** 判斷是不是錄音筆的裸 Opus 封包檔。 */
+/**
+ * 判斷是不是錄音筆的裸 Opus 封包檔。
+ * 錄音筆的封包有兩種寫法，都要接受：
+ * - code 3 + padding（資料不滿 40 bytes 時，後面補 0），例如開頭 0x4B 0x41
+ * - code 0（資料剛好填滿 40 bytes，整包就是一個 frame），例如開頭 0x48
+ * 共同點是每包的編碼設定（TOC 前 5 bits 與單／雙聲道）都一樣。
+ */
 export function isDeviceRawOpus(bytes: Uint8Array): boolean {
   if (bytes.length === 0 || bytes.length % DEVICE_PACKET_BYTES !== 0) return false;
   if (OGG_MAGIC.every((b, i) => bytes[i] === b)) return false;
-  // 抽查前幾包：每包都要是 code 3（TOC 低兩位 = 3）、只含 1 個 frame，且 padding 長度合理。
-  const checks = Math.min(20, bytes.length / DEVICE_PACKET_BYTES);
+  const total = bytes.length / DEVICE_PACKET_BYTES;
+  const checks = Math.min(200, total);
+  const config = bytes[0] & 0xfc; // TOC 去掉最後 2 bits（frame 數的寫法）
   for (let i = 0; i < checks; i++) {
     const p = bytes.subarray(i * DEVICE_PACKET_BYTES, (i + 1) * DEVICE_PACKET_BYTES);
-    if ((p[0] & 0x03) !== 3) return false;
-    if ((p[1] & 0x3f) !== 1) return false;
+    if ((p[0] & 0xfc) !== config) return false;
+    const code = p[0] & 0x03;
+    if (code === 3 && (p[1] & 0x3f) !== 1) return false;
+    if (code === 1 || code === 2) return false;
   }
   return true;
 }
