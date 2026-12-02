@@ -7,6 +7,7 @@ import CalendarPanel from "@/components/CalendarPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
+import MindMap from "@/components/MindMap";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
 import TranscriptEditor from "@/components/TranscriptEditor";
@@ -21,7 +22,9 @@ import {
   type MeetingOutput,
 } from "@/lib/client-api";
 import { applyMarks } from "@/lib/highlights";
+import { buildMindmapPrompt } from "@/lib/mindmap-prompt";
 import { buildMinutesPrompt, MINUTES_TEMPLATES, type MinutesTemplate } from "@/lib/minutes-prompt";
+import { outputLabel } from "@/lib/outputs";
 import {
   buildTranslatePrompt,
   parseTranslationVariant,
@@ -609,6 +612,19 @@ export default function Home() {
     });
   }
 
+  async function startMindmapHandoff() {
+    const prompt = buildMindmapPrompt({ title, transcript, minutes });
+    const copied = await copyText(prompt);
+    setHandoff({
+      key: "mindmap:",
+      title: "交給 Claude 產生心智圖",
+      prompt,
+      copied,
+      saveLabel: "儲存心智圖",
+      placeholder: "把 Claude 產生的大綱（# 開頭的那一整段）貼在這裡",
+    });
+  }
+
   async function saveHandoff(text: string) {
     if (!handoff || !text) return;
     setError("");
@@ -659,6 +675,10 @@ export default function Home() {
     void startJob("translation", translationVariant(lang, source), buildTranslatePrompt({ lang, source, text }));
   }
 
+  function startMindmapJob() {
+    void startJob("mindmap", "", buildMindmapPrompt({ title, transcript, minutes }));
+  }
+
   async function cancelJob(job: JobRow) {
     if (!currentId) return;
     try {
@@ -689,7 +709,7 @@ export default function Home() {
   }
 
   async function removeOutput(o: MeetingOutput) {
-    if (!idRef.current || !confirm(`刪除「${translationLabel(o.variant)}」翻譯？`)) return;
+    if (!idRef.current || !confirm(`刪除「${outputLabel(o)}」？`)) return;
     try {
       await meetingsApi.removeOutput(passcode, idRef.current, o.kind, o.variant);
       setOutputs((list) => list.filter((x) => x !== o));
@@ -1043,6 +1063,28 @@ export default function Home() {
                 )}
               </div>
             )}
+            {transcript.trim() && (
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-medium">4. 心智圖</span>
+                <button
+                  onClick={startMindmapHandoff}
+                  disabled={busy}
+                  className="rounded-md border border-border px-3 py-1.5 disabled:opacity-40"
+                  title={minutes ? "用會議紀錄產生" : "用逐字稿產生"}
+                >
+                  複製給 Claude 產生
+                </button>
+                {homeserver.enabled && (
+                  <button
+                    onClick={startMindmapJob}
+                    disabled={busy}
+                    className="rounded-md border border-accent px-3 py-1.5 text-accent disabled:opacity-40"
+                  >
+                    🏠 自動產生
+                  </button>
+                )}
+              </div>
+            )}
             {homeserver.enabled && transcript.trim() && (
               <div className="space-y-1">
                 <HomeserverStatus lastSeenAt={homeserver.lastSeenAt} now={clock} />
@@ -1091,7 +1133,9 @@ export default function Home() {
               <div className="mb-4 flex flex-wrap gap-1 border-b border-border" role="tablist">
                 {[
                   ...(minutes ? [{ key: "minutes", label: "會議紀錄" }] : []),
-                  ...outputs.map((o) => ({ key: `${o.kind}:${o.variant}`, label: `翻譯：${translationLabel(o.variant)}` })),
+                  ...[...outputs]
+                    .sort((a, b) => Number(b.kind === "mindmap") - Number(a.kind === "mindmap"))
+                    .map((o) => ({ key: `${o.kind}:${o.variant}`, label: outputLabel(o) })),
                 ].map((tab) => (
                   <button
                     key={tab.key}
@@ -1143,6 +1187,35 @@ export default function Home() {
                 }
                 const shown = output ?? outputs[0];
                 if (!shown) return null;
+                if (shown.kind === "mindmap") {
+                  return (
+                    <>
+                      <div className="mb-3 flex flex-wrap justify-end gap-2">
+                        <button
+                          onClick={startMindmapHandoff}
+                          disabled={busy}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                          title="再交給 Claude 產生一次，取代目前的心智圖"
+                        >
+                          重新產生
+                        </button>
+                        <button
+                          onClick={() => download(`${baseName}-心智圖.md`, shown.content)}
+                          className="rounded-md border border-border px-3 py-1 text-sm"
+                        >
+                          下載大綱 .md
+                        </button>
+                        <button
+                          onClick={() => removeOutput(shown)}
+                          className="rounded-md border border-border px-3 py-1 text-sm text-danger"
+                        >
+                          刪除
+                        </button>
+                      </div>
+                      <MindMap markdown={shown.content} fileBaseName={baseName} />
+                    </>
+                  );
+                }
                 const parsed = parseTranslationVariant(shown.variant);
                 const isTranscript = parsed?.source !== "minutes";
                 const label = translationLabel(shown.variant);

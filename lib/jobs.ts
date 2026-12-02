@@ -8,8 +8,8 @@
 import { timingSafeEqual } from "./auth";
 import { getDb, saveOutput } from "./db";
 
-export type JobKind = "minutes" | "translation";
-export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation"];
+export type JobKind = "minutes" | "translation" | "mindmap";
+export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap"];
 export type JobStatus = "pending" | "claimed" | "done" | "error";
 
 export interface JobRow {

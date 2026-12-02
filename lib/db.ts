@@ -33,7 +33,7 @@ export interface MeetingOutput {
   updated_at: string;
 }
 
-export const OUTPUT_KINDS = ["translation"] as const;
+export const OUTPUT_KINDS = ["translation", "mindmap"] as const;
 
 /** 可以由前端修改的欄位。 */
 export const EDITABLE_FIELDS = [
