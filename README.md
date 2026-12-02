@@ -41,8 +41,7 @@ mp3 / m4a / wav 等一般音檔也可以直接上傳。
    | `JOB_RUNNER_SECRET` | （選填）homeserver 自動處理用的密鑰，隨機產生一長串；homeserver 的 `MEETING_NOTES_SECRET` 填同一串。設了才會出現「🏠 自動整理／自動翻譯」 |
 
 3. Workers AI 不用另外設定，`wrangler.jsonc` 裡的 `ai` binding 會自動接上。
-4. D1 資料庫也不用手動建：`wrangler.jsonc` 的 `d1_databases` 沒寫 `database_id`，第一次部署時 wrangler 會自動建立名為 `meeting-notes` 的資料庫；資料表由程式第一次使用時自動建立。
-   如果部署時出現 D1 相關錯誤，改成在後台 **Storage & Databases → D1** 手動建立 `meeting-notes`，把 Database ID 填進 `wrangler.jsonc` 的 `database_id`。
+4. D1 資料庫 `meeting-notes` 已在後台建立，ID 寫在 `wrangler.jsonc`；資料表由程式第一次使用時自動建立，不用跑 migration。
 
 `wrangler.jsonc` 裡的 `"keep_vars": true` 不要拿掉，否則每次部署都會清掉後台設定的密鑰。
 

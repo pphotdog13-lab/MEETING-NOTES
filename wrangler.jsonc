@@ -15,12 +15,13 @@
   "ai": {
     "binding": "AI"
   },
-  // 歷史紀錄存在 Cloudflare D1（SQLite）。沒有寫 database_id：第一次部署時 wrangler 會自動建立資料庫。
+  // 歷史紀錄存在 Cloudflare D1（SQLite），資料庫在後台手動建立。
   // 資料表由程式在第一次使用時自動建立（lib/db.ts），不需要另外跑 migration。
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "meeting-notes"
+      "database_name": "meeting-notes",
+      "database_id": "ca6eef14-9fce-4a40-85df-821222c72775"
     }
   ],
   "observability": {
