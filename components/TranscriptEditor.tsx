@@ -54,7 +54,7 @@ export default function TranscriptEditor({ transcript, readOnly, onChange }: Pro
 
       {mode === "edit" ? (
         <>
-          <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再交給 Claude 整理。</p>
+          <p className="mb-2 text-xs text-muted">可以直接修改錯字，會自動存檔；改完再產生會議紀錄。</p>
           <textarea
             value={transcript}
             onChange={(e) => onChange(e.target.value)}

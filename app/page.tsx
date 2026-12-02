@@ -976,22 +976,17 @@ export default function Home() {
                 </select>
               )}
               <button
-                onClick={startMinutesHandoff}
+                onClick={homeserver.enabled ? startMinutesJob : startMinutesHandoff}
                 disabled={!transcript.trim() || busy}
                 className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
+                title={
+                  homeserver.enabled
+                    ? "交給家裡的 homeserver 用 Claude 訂閱整理，完成後會自動出現在下方"
+                    : "複製整理指示，貼到 claude.ai"
+                }
               >
-                2. 複製給 Claude 整理
+                {homeserver.enabled ? "2. 產生會議紀錄" : "2. 複製給 Claude 整理"}
               </button>
-              {homeserver.enabled && (
-                <button
-                  onClick={startMinutesJob}
-                  disabled={!transcript.trim() || busy}
-                  className="rounded-md border border-accent px-4 py-2 font-medium text-accent disabled:opacity-40"
-                  title="交給家裡的 homeserver 用 Claude 訂閱自動整理，完成後會自動出現"
-                >
-                  🏠 自動整理
-                </button>
-              )}
               {fullAudio && transcript && speakerLabels(transcript).length === 0 && (
                 <button
                   onClick={addSpeakers}
@@ -1064,49 +1059,49 @@ export default function Home() {
                   ))}
                 </select>
                 <button
-                  onClick={() => startTranslateHandoff()}
+                  onClick={() => (homeserver.enabled ? startTranslateJob() : startTranslateHandoff())}
                   disabled={busy || (translateSource === "minutes" && !minutes)}
-                  className="rounded-md border border-border px-3 py-1.5 disabled:opacity-40"
+                  className="rounded-md border border-accent px-3 py-1.5 font-medium text-accent disabled:opacity-40"
                 >
-                  複製給 Claude 翻譯
+                  {homeserver.enabled ? "翻譯" : "複製給 Claude 翻譯"}
                 </button>
-                {homeserver.enabled && (
-                  <button
-                    onClick={() => startTranslateJob()}
-                    disabled={busy || (translateSource === "minutes" && !minutes)}
-                    className="rounded-md border border-accent px-3 py-1.5 text-accent disabled:opacity-40"
-                  >
-                    🏠 自動翻譯
-                  </button>
-                )}
               </div>
             )}
             {transcript.trim() && (
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <span className="font-medium">4. 心智圖</span>
                 <button
-                  onClick={startMindmapHandoff}
+                  onClick={homeserver.enabled ? startMindmapJob : startMindmapHandoff}
                   disabled={busy}
-                  className="rounded-md border border-border px-3 py-1.5 disabled:opacity-40"
+                  className="rounded-md border border-accent px-3 py-1.5 font-medium text-accent disabled:opacity-40"
                   title={minutes ? "用會議紀錄產生" : "用逐字稿產生"}
                 >
-                  複製給 Claude 產生
+                  {homeserver.enabled ? "產生心智圖" : "複製給 Claude 產生"}
                 </button>
-                {homeserver.enabled && (
-                  <button
-                    onClick={startMindmapJob}
-                    disabled={busy}
-                    className="rounded-md border border-accent px-3 py-1.5 text-accent disabled:opacity-40"
-                  >
-                    🏠 自動產生
-                  </button>
-                )}
               </div>
             )}
             {homeserver.enabled && transcript.trim() && (
               <div className="space-y-1">
                 <HomeserverStatus lastSeenAt={homeserver.lastSeenAt} now={clock} />
                 <JobList jobs={jobs} now={clock} onCancel={cancelJob} />
+                <p className="text-xs text-muted">
+                  homeserver 沒開的時候，也可以改用 claude.ai 手動：
+                  <button onClick={startMinutesHandoff} disabled={busy} className="mx-1 underline">
+                    複製會議紀錄指示
+                  </button>
+                  ·
+                  <button
+                    onClick={() => startTranslateHandoff()}
+                    disabled={busy || (translateSource === "minutes" && !minutes)}
+                    className="mx-1 underline"
+                  >
+                    複製翻譯指示
+                  </button>
+                  ·
+                  <button onClick={startMindmapHandoff} disabled={busy} className="mx-1 underline">
+                    複製心智圖指示
+                  </button>
+                </p>
               </div>
             )}
             {currentId && passcode && (minutes || outputs.length > 0) && (
@@ -1181,7 +1176,7 @@ export default function Home() {
                     <>
                       <div className="mb-3 flex flex-wrap justify-end gap-2">
                         <button
-                          onClick={startMinutesHandoff}
+                          onClick={homeserver.enabled ? startMinutesJob : startMinutesHandoff}
                           disabled={busy}
                           className="rounded-md border border-border px-3 py-1 text-sm"
                           title="再交給 Claude 整理一次，取代目前的紀錄"
@@ -1221,7 +1216,7 @@ export default function Home() {
                     <>
                       <div className="mb-3 flex flex-wrap justify-end gap-2">
                         <button
-                          onClick={startMindmapHandoff}
+                          onClick={homeserver.enabled ? startMindmapJob : startMindmapHandoff}
                           disabled={busy}
                           className="rounded-md border border-border px-3 py-1 text-sm"
                           title="再交給 Claude 產生一次，取代目前的心智圖"
@@ -1252,7 +1247,12 @@ export default function Home() {
                   <>
                     <div className="mb-3 flex flex-wrap justify-end gap-2">
                       <button
-                        onClick={() => parsed && startTranslateHandoff(parsed.lang, parsed.source)}
+                        onClick={() =>
+                          parsed &&
+                          (homeserver.enabled
+                            ? startTranslateJob(parsed.lang, parsed.source)
+                            : startTranslateHandoff(parsed.lang, parsed.source))
+                        }
                         disabled={busy || !parsed || (parsed.source === "minutes" && !minutes)}
                         className="rounded-md border border-border px-3 py-1 text-sm disabled:opacity-40"
                         title="再交給 Claude 翻譯一次（例如逐字稿改過之後），取代目前的翻譯"
