@@ -85,6 +85,10 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
     assembler: new OpusPacketAssembler(),
     all: [] as Uint8Array[],
     chunker: null as LiveChunker | null,
+    /** 收到的藍牙音訊封包數（除錯用，不管有沒有在錄） */
+    frames: 0,
+    /** 等音訊的補救計時器 */
+    nudge: [] as ReturnType<typeof setTimeout>[],
   });
   const callbacks = useRef({ onStart, onChunk, onMark, onStop, onFile, onError });
   useEffect(() => {
@@ -134,6 +138,9 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
     const s = r.current;
     switch (e.kind) {
       case "audio": {
+        s.frames++;
+        if (s.frames === 1) addLog(`← 第一個音訊封包 ${hex(e.data)}${s.recording ? "" : "（還沒開始錄，先略過）"}`);
+        else if (s.frames % 500 === 0) addLog(`← 音訊封包累計 ${s.frames} 個`);
         if (!s.recording || s.paused) return;
         const packets = s.assembler.push(e.data);
         s.all.push(...packets);
@@ -233,7 +240,10 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       const { OpusDecoder } = await import("opus-decoder");
       const decoder = new OpusDecoder({ channels: 1, sampleRate: TARGET_SAMPLE_RATE, preSkip: 0 });
       await decoder.ready;
+      clearNudges();
       r.current = {
+        frames: r.current.frames,
+        nudge: [],
         recording: true,
         paused: false,
         decoder,
@@ -249,10 +259,46 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       else await d.startRecord();
       callbacks.current.onStart();
       setRec("recording");
+      scheduleNudges(fromButton);
     } catch (err) {
       r.current.recording = false;
       callbacks.current.onError(`無法開始錄音：${(err as Error).message}`);
     }
+  }
+
+  /**
+   * 有些情況錄音筆開始錄了卻不把聲音傳過來（例如用錄音筆按鍵開始、或連線前就在錄）。
+   * 原廠 App 在收到「錄音時間」(03 16) 後才開始轉送音訊，所以沒收到聲音時：
+   * 2.5 秒後問一次錄音時間 (03 15)；5 秒後還是沒有，再送一次「開始錄音」(01 00)，這是確定有聲音的做法。
+   */
+  function scheduleNudges(fromButton: boolean) {
+    const s = r.current;
+    const silent = () => s.recording && !s.paused && s.all.length === 0 && dev.current;
+    s.nudge.push(
+      setTimeout(() => {
+        if (!silent()) return;
+        addLog("還沒收到聲音 → 問錄音時間");
+        void dev.current?.send([0x03, 0x15]).catch(() => {});
+      }, 2500),
+      setTimeout(() => {
+        if (!silent()) return;
+        addLog(fromButton ? "還是沒有聲音 → 改由網頁送「開始錄音」" : "還是沒有聲音 → 再送一次「開始錄音」");
+        void dev.current?.startRecord().catch(() => {});
+      }, 5000),
+    );
+  }
+
+  function clearNudges() {
+    for (const t of r.current.nudge) clearTimeout(t);
+    r.current.nudge = [];
+  }
+
+  /** 使用者手動要求：再送一次開始錄音（不重設已收到的音訊） */
+  function retryAudio() {
+    addLog("手動：再送一次「開始錄音」");
+    setNoAudio(false);
+    void dev.current?.startRecord().catch((err) => callbacks.current.onError(`送不出去：${(err as Error).message}`));
+    r.current.nudge.push(setTimeout(() => setNoAudio(r.current.recording && r.current.all.length === 0), 6000));
   }
 
   async function togglePause(fromButton = false) {
@@ -284,6 +330,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
   async function finish() {
     const s = r.current;
     if (!s.recording) return;
+    clearNudges();
     s.recording = false;
     s.chunker?.flush();
     s.decoder?.free();
@@ -463,7 +510,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       </div>
 
       {conn === "connected" && deviceBusy && !active && (
-        <p className="text-xs text-muted">錄音筆目前正在錄音（用按鍵開始的）。按「開始錄音」會由網頁接手，或在錄音筆上停止後再開始。</p>
+        <p className="text-xs text-muted">錄音筆在連線前就自己開始錄音了，這時它可能不會把聲音即時傳過來。要邊錄邊出逐字稿：先在錄音筆上按停止，再按這裡的「開始錄音」。或讓它繼續錄，錄完用下面的「讀取檔案清單」下載後轉文字。</p>
       )}
       {conn !== "connected" && rec !== "stopped" && (
         <p className="text-xs text-muted">
@@ -477,7 +524,15 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       )}
       {noAudio && (
         <p className="text-sm text-danger">
-          已經開始錄音，但還沒收到錄音筆傳來的聲音。請打開下面的「除錯紀錄」，按「複製」貼給開發者。
+          已經開始錄音，但還沒收到錄音筆傳來的聲音。
+          <button onClick={retryAudio} className="ml-1 underline">
+            再要求一次
+          </button>
+          <br />
+          <span className="text-xs">
+            還是不行的話：在錄音筆上按停止 → 按這裡的「停止」→ 再按網頁的「開始錄音」（不要用錄音筆的按鍵開始）。
+            錄音筆自己錄好的檔案也可以用下面的「讀取檔案清單」下載。仍然不行請打開「除錯紀錄」按「複製」貼給開發者。
+          </span>
         </p>
       )}
       {rec === "stopped" && download && (
