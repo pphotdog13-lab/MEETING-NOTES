@@ -35,6 +35,11 @@ function localFileName(name: string): string {
   return /\.opus$/i.test(name) ? name : `${name.replace(/\.?opus$/i, "")}.opus`;
 }
 
+/** 檔名裡的「2026-12-03_15-45-56」；找不到就用整個檔名排序。 */
+function recordedAt(name: string): string {
+  return name.match(/20\d{2}-?\d{2}-?\d{2}[_ -]?\d{2}-?\d{2}-?\d{2}/)?.[0].replace(/\D/g, "") ?? name;
+}
+
 function formatSize(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
@@ -395,9 +400,9 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
     if (!f.listing) return;
     f.listing = false;
     if (f.listTimer) clearTimeout(f.listTimer);
-    // 同一個檔名只留一筆；檔名是日期時間，倒過來排就是最新的在上面
+    // 同一個檔名只留一筆；依檔名裡的錄音時間排，最新的在上面（不管開頭是 note 還是 call）
     const unique = [...new Map(f.files.map((x) => [x.name, x])).values()];
-    setFiles(unique.sort((a, b) => b.name.localeCompare(a.name)));
+    setFiles(unique.sort((a, b) => recordedAt(b.name).localeCompare(recordedAt(a.name))));
     setListing(false);
   }
 
