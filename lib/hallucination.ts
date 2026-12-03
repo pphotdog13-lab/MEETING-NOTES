@@ -5,7 +5,7 @@
 import type { Segment } from "./segments";
 
 /** 中英文會議裡幾乎不會出現的文字（韓文、俄文、泰文、阿拉伯文、印度文）和亂碼符號。 */
-const FOREIGN = /[Ѐ-ӿᄀ-ᇿ㄰-㆏가-힯฀-๿؀-ۿऀ-ॿ�]+/g;
+const FOREIGN = /[\u0400-\u04ff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f\ufffd]+/g;
 
 /** 同一個字連續重複 8 次以上（例如「抵抵抵抵抵抵抵抵」）：幾乎一定是幻覺。 */
 const RUN = /(.)\1{7,}/u;
