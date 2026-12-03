@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import AskPanel from "@/components/AskPanel";
 import CalendarPanel from "@/components/CalendarPanel";
 import EmailPanel from "@/components/EmailPanel";
+import GlossaryPanel from "@/components/GlossaryPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import DevicePanel from "@/components/DevicePanel";
 import HistoryPanel from "@/components/HistoryPanel";
@@ -33,6 +34,7 @@ import {
   type MeetingInput,
   type MeetingOutput,
 } from "@/lib/client-api";
+import { glossaryForClaude, parseGlossary } from "@/lib/glossary";
 import { applyMarks } from "@/lib/highlights";
 import { LIVE_CHUNK_KEY, LIVE_CHUNK_OPTIONS, DEFAULT_LIVE_CHUNK_SECONDS, parseLiveChunkSeconds } from "@/lib/live-chunker";
 import { buildMindmapPrompt } from "@/lib/mindmap-prompt";
@@ -155,6 +157,9 @@ export default function Home() {
   const [pipeline, setPipeline] = useState<PipelineSettings>(DEFAULT_PIPELINE_SETTINGS);
   const [liveChunk, setLiveChunk] = useState(DEFAULT_LIVE_CHUNK_SECONDS);
   const [shareKey, setShareKey] = useState(0);
+  // 📚 常用詞庫（原文）；給 Claude 的說明由它算出來
+  const [glossaryText, setGlossaryText] = useState("");
+  const glossary = glossaryForClaude(parseGlossary(glossaryText));
   const jobsRef = useRef<JobRow[]>([]);
   const loadResultsRef = useRef<((id: string, finished: JobRow[]) => Promise<void>) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -198,6 +203,10 @@ export default function Home() {
         .then((c) => !cancelled && setHomeserver(c.homeserver))
         .catch(() => {});
     load();
+    meetingsApi
+      .getGlossary(passcode)
+      .then((t) => !cancelled && setGlossaryText(t))
+      .catch(() => {});
     const t = setInterval(load, 60_000);
     return () => {
       cancelled = true;
@@ -691,7 +700,7 @@ export default function Home() {
   // ---- 交給 Claude（訂閱）：複製到 claude.ai，再把結果貼回來 ----
 
   async function startMinutesHandoff() {
-    const prompt = buildMinutesPrompt({ transcript, date, notes, template });
+    const prompt = buildMinutesPrompt({ transcript, date, notes, glossary, template });
     const copied = await copyText(prompt);
     setHandoff({
       key: "minutes",
@@ -733,7 +742,7 @@ export default function Home() {
   }
 
   async function startProofreadHandoff() {
-    const prompt = buildProofreadPrompt({ transcript, notes });
+    const prompt = buildProofreadPrompt({ transcript, notes, glossary });
     const copied = await copyText(prompt);
     setHandoff({
       key: "proofread:",
@@ -807,7 +816,7 @@ export default function Home() {
   }
 
   function startMinutesJob() {
-    void startJob("minutes", "", buildMinutesPrompt({ transcript, date, notes, template }));
+    void startJob("minutes", "", buildMinutesPrompt({ transcript, date, notes, glossary, template }));
   }
 
   function startTranslateJob(lang = translateLang, source = translateSource) {
@@ -817,7 +826,7 @@ export default function Home() {
   }
 
   function startProofreadJob() {
-    void startJob("proofread", "", buildProofreadPrompt({ transcript, notes }));
+    void startJob("proofread", "", buildProofreadPrompt({ transcript, notes, glossary }));
   }
 
   function startMindmapJob() {
@@ -1170,11 +1179,20 @@ export default function Home() {
                     setNotes(e.target.value);
                     scheduleSave({ notes: e.target.value });
                   }}
-                  placeholder="例如：Amy、Ben；首都機場、桃園機場、長榮航空"
+                  placeholder="例如：Amy、Ben；這場會議才會提到的詞"
                   className="w-full rounded-md border border-border bg-background px-3 py-2"
                 />
               </label>
             </div>
+            {passcode && (
+              <GlossaryPanel
+                passcode={passcode}
+                text={glossaryText}
+                onSaved={setGlossaryText}
+                transcript={transcript}
+                onApplyToTranscript={(fixed) => void applyProofread(fixed)}
+              />
+            )}
 
             <div className="flex flex-wrap items-center gap-3">
               {mode === "upload" && !fromHistory && (

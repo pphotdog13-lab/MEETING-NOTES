@@ -139,10 +139,12 @@ export function buildUserContent({
   transcript,
   date,
   notes,
+  glossary,
 }: {
   transcript: string;
   date?: string;
   notes?: string;
+  glossary?: string;
 }): string {
   // 附上星期幾，Claude 換算「下週五」之類的日期才不會算錯。
   const d = date?.trim() ?? "";
@@ -151,6 +153,7 @@ export function buildUserContent({
   return [
     `會議日期：${dateLine}`,
     notes?.trim() ? `補充說明（與會者、背景等）：${notes.trim()}` : null,
+    glossary?.trim() ? `專有名詞（逐字稿裡發音相近的請照這個寫法）：\n${glossary.trim()}` : null,
     "",
     "<transcript>",
     transcript.trim(),
@@ -165,6 +168,7 @@ export function buildMinutesPrompt(input: {
   transcript: string;
   date?: string;
   notes?: string;
+  glossary?: string;
   template?: MinutesTemplate;
 }): string {
   return `${minutesSystemPrompt(input.template)}\n\n---\n\n${buildUserContent(input)}`;

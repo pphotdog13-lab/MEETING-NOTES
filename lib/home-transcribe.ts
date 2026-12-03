@@ -9,6 +9,8 @@ import { getDb } from "./db";
 import { createJob, type JobRow } from "./jobs";
 import { pipelineSteps, type PipelineOptions } from "./pipeline";
 import { formatTimestamp, refineSegments, type Segment } from "./segments";
+import { applyFixes, whisperVocab } from "./glossary";
+import { getGlossary } from "./glossary-store";
 import { whisperPrompt } from "./whisper-prompt";
 
 export const AUDIO_PART_BYTES = 1024 * 1024;
@@ -93,7 +95,7 @@ export async function createTranscribeJob(
   const spec: TranscribeSpec = {
     ...input,
     language: input.language === "auto" ? "" : input.language,
-    prompt: whisperPrompt(m.notes),
+    prompt: whisperPrompt(whisperVocab(m.notes, await getGlossary())),
   };
   const chain = pipeline ? { steps: pipelineSteps(pipeline), options: pipeline } : null;
   const job = await createJob(meetingId, "transcribe", input.uploadId, JSON.stringify(spec), chain);
@@ -125,7 +127,9 @@ export function transcriptFromResult(output: string): { transcript: string; dura
 }
 
 export async function saveTranscribeResult(db: D1Database, meetingId: string, uploadId: string, output: string) {
-  const { transcript, duration } = transcriptFromResult(output);
+  const parsed = transcriptFromResult(output);
+  const duration = parsed.duration;
+  const transcript = applyFixes(parsed.transcript, (await getGlossary()).fixes);
   if (!transcript) throw new Error("沒有辨識到任何語音內容");
   await db
     .prepare(

@@ -86,7 +86,13 @@ def to_traditional():
         from opencc import OpenCC
 
         cc = OpenCC("s2twp")
-        return cc.convert
+
+        def convert(text: str) -> str:
+            out = cc.convert(text)
+            # OpenCC 會把「台」轉成「臺」（台南→臺南），台灣日常多寫「台」：原文沒有「臺」就換回來
+            return out if "臺" in text else out.replace("臺", "台")
+
+        return convert
     except Exception:
         return None
 

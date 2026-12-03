@@ -1,6 +1,8 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { checkPasscode } from "@/lib/auth";
 import { toSegments, type DgResponse } from "@/lib/diarize-format";
+import { applyFixes } from "@/lib/glossary";
+import { getGlossary } from "@/lib/glossary-store";
 
 // 整場錄音 → Cloudflare Workers AI 的 Deepgram Nova-3 → 含「說話者」的逐字稿。
 // 說話者編號只在同一次請求內一致，所以這裡一定是整檔一次送，不切段。
@@ -49,5 +51,6 @@ export async function POST(request: Request) {
   if (segments.length === 0) {
     return Response.json({ error: "沒有辨識到任何語音內容" }, { status: 422 });
   }
-  return Response.json({ segments });
+  const { fixes } = await getGlossary();
+  return Response.json({ segments: segments.map((s) => ({ ...s, text: applyFixes(s.text, fixes) })) });
 }

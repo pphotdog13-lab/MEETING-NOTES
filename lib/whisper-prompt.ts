@@ -6,6 +6,6 @@ export const WHISPER_BASE_PROMPT =
 
 /** vocab：使用者在「補充說明」寫的人名、地名、專有名詞；context：上一段的結尾。 */
 export function whisperPrompt(vocab: string, context = ""): string {
-  const v = vocab.replace(/\s+/g, " ").trim().slice(0, 120);
+  const v = vocab.replace(/\s+/g, " ").trim().slice(0, 160);
   return [WHISPER_BASE_PROMPT, v && `這次會提到：${v}。`, context.slice(-150)].filter(Boolean).join("\n");
 }

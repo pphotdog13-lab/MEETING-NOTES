@@ -8,6 +8,8 @@
 import { timingSafeEqual } from "./auth";
 import { saveAnswer } from "./ask";
 import { getDb, getMeeting, saveOutput } from "./db";
+import { glossaryForClaude } from "./glossary";
+import { getGlossary } from "./glossary-store";
 import { cleanupAudio, deleteAudio, saveTranscribeResult } from "./home-transcribe";
 import { buildStep, pipelineSteps, type PipelineChain, type PipelineOptions } from "./pipeline";
 
@@ -175,9 +177,10 @@ async function enqueueNextStep(meetingId: string, chain: PipelineChain): Promise
   const m = await getMeeting(meetingId);
   if (!m) return null;
   const steps = [...chain.steps];
+  const glossary = glossaryForClaude(await getGlossary());
   while (steps.length) {
     const step = steps.shift()!;
-    const built = buildStep(step, m, chain.options);
+    const built = buildStep(step, m, chain.options, glossary);
     if (built) return createJob(meetingId, built.kind, built.variant, built.prompt, { steps, options: chain.options });
   }
   return null;

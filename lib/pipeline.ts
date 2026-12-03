@@ -66,16 +66,23 @@ export function buildStep(
   step: PipelineStep,
   m: Pick<Meeting, "title" | "transcript" | "minutes" | "meeting_date" | "notes">,
   o: PipelineOptions,
+  glossary = "",
 ): { kind: PipelineStep; variant: string; prompt: string } | null {
   if (!m.transcript.trim()) return null;
   switch (step) {
     case "proofread":
-      return { kind: step, variant: "", prompt: buildProofreadPrompt({ transcript: m.transcript, notes: m.notes }) };
+      return { kind: step, variant: "", prompt: buildProofreadPrompt({ transcript: m.transcript, notes: m.notes, glossary }) };
     case "minutes":
       return {
         kind: step,
         variant: "",
-        prompt: buildMinutesPrompt({ transcript: m.transcript, date: m.meeting_date, notes: m.notes, template: o.template }),
+        prompt: buildMinutesPrompt({
+          transcript: m.transcript,
+          date: m.meeting_date,
+          notes: m.notes,
+          glossary,
+          template: o.template,
+        }),
       };
     case "translation": {
       if (!o.translateLang) return null;

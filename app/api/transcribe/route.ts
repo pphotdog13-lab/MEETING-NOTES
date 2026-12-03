@@ -1,6 +1,8 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { checkPasscode } from "@/lib/auth";
 import { refineSegments } from "@/lib/segments";
+import { applyFixes, whisperVocab } from "@/lib/glossary";
+import { getGlossary } from "@/lib/glossary-store";
 import { whisperPrompt } from "@/lib/whisper-prompt";
 
 // 單段錄音（16 kHz 單聲道 WAV）→ Cloudflare Workers AI Whisper → 逐字稿。
@@ -28,6 +30,8 @@ export async function POST(request: Request) {
   const vocab = String(form.get("vocab") ?? "");
   const offset = Number(form.get("offset") ?? 0) || 0;
 
+  // 📚 常用詞庫：詞放進提示，固定更正在辨識完直接套用
+  const glossary = await getGlossary();
   const { env } = getCloudflareContext();
   let result: Ai_Cf_Openai_Whisper_Large_V3_Turbo_Output;
   try {
@@ -36,7 +40,7 @@ export async function POST(request: Request) {
       task: "transcribe",
       ...(language === "auto" ? {} : { language }),
       vad_filter: true,
-      initial_prompt: whisperPrompt(vocab, context),
+      initial_prompt: whisperPrompt(whisperVocab(vocab, glossary), context),
     });
   } catch (err) {
     console.error("whisper failed", err);
@@ -49,14 +53,18 @@ export async function POST(request: Request) {
   // 16 kHz、16-bit、單聲道 WAV：每秒 32000 bytes（扣掉 44 bytes 檔頭）。
   const duration = Math.max(0, (audio.size - 44) / 32000);
   const segments = refineSegments({
-    segments: (result.segments ?? []).map((s) => ({ start: s.start ?? 0, end: s.end ?? 0, text: s.text ?? "" })),
-    text: result.text ?? "",
+    segments: (result.segments ?? []).map((s) => ({
+      start: s.start ?? 0,
+      end: s.end ?? 0,
+      text: applyFixes(s.text ?? "", glossary.fixes),
+    })),
+    text: applyFixes(result.text ?? "", glossary.fixes),
     vtt: result.vtt,
     duration,
     offset,
   });
 
-  return Response.json({ text: result.text?.trim() ?? "", segments });
+  return Response.json({ text: applyFixes(result.text?.trim() ?? "", glossary.fixes), segments });
 }
 
 function toBase64(bytes: Uint8Array): string {

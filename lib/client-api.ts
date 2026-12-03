@@ -125,4 +125,7 @@ export const meetingsApi = {
     }),
   removeQuestion: (passcode: string, id: string) =>
     call<{ ok: true }>(passcode, `/api/ask?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getGlossary: (passcode: string) => call<{ text: string }>(passcode, "/api/glossary").then((r) => r.text),
+  saveGlossary: (passcode: string, text: string) =>
+    call<{ text: string }>(passcode, "/api/glossary", { method: "PUT", body: JSON.stringify({ text }) }).then((r) => r.text),
 };
