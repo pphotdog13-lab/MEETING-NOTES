@@ -9,6 +9,13 @@ import DevicePanel from "@/components/DevicePanel";
 import HistoryPanel from "@/components/HistoryPanel";
 import JobList, { HomeserverStatus } from "@/components/JobList";
 import MindMap from "@/components/MindMap";
+import PipelinePanel, {
+  DEFAULT_PIPELINE_SETTINGS,
+  parsePipelineSettings,
+  PIPELINE_KEY,
+  pipelineHasSteps,
+  type PipelineSettings,
+} from "@/components/PipelinePanel";
 import SharePanel from "@/components/SharePanel";
 import RecorderPanel from "@/components/RecorderPanel";
 import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
@@ -139,6 +146,9 @@ export default function Home() {
   const [engine, setEngine] = useState<Engine>("whisper");
   // 整場錄音（上傳的檔案或剛錄好的錄音），用來整檔送去標註說話者。
   const [fullAudio, setFullAudio] = useState<Blob | null>(null);
+  const [pipeline, setPipeline] = useState<PipelineSettings>(DEFAULT_PIPELINE_SETTINGS);
+  const jobsRef = useRef<JobRow[]>([]);
+  const loadResultsRef = useRef<((id: string, finished: JobRow[]) => Promise<void>) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const minutesRef = useRef<HTMLElement>(null);
@@ -157,6 +167,8 @@ export default function Home() {
     if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
     const storedTemplate = readStored(TEMPLATE_KEY);
     if (MINUTES_TEMPLATES.some((t) => t.id === storedTemplate)) setTemplate(storedTemplate as MinutesTemplate);
+    const storedPipeline = readStored(PIPELINE_KEY);
+    if (storedPipeline) setPipeline(parsePipelineSettings(storedPipeline));
   }, []);
 
   // 給「幾分鐘前／後」之類的顯示用的時間，每 15 秒更新。
@@ -191,13 +203,16 @@ export default function Home() {
       try {
         const latest = await meetingsApi.listJobs(passcode, currentId);
         if (cancelled || idRef.current !== currentId) return;
-        setJobs((prev) => {
-          const finishedNow = latest.filter(
-            (j) => j.status === "done" && prev.some((p) => p.id === j.id && p.status !== "done"),
-          );
-          if (finishedNow.length > 0) void loadResults(currentId, finishedNow);
-          return latest;
-        });
+        // 一鍵全自動時，伺服器會在兩次查詢之間自己排下一步，那種工作 prev 裡還沒有；
+        // prev 是空的（剛打開這筆紀錄）時不算，免得把舊的結果當成新完成的。
+        const prev = jobsRef.current;
+        const finishedNow =
+          prev.length === 0
+            ? []
+            : latest.filter((j) => j.status === "done" && !prev.some((p) => p.id === j.id && p.status === "done"));
+        jobsRef.current = latest;
+        setJobs(latest);
+        if (finishedNow.length > 0) void loadResultsRef.current?.(currentId, finishedNow);
       } catch {
         /* 下次再試 */
       }
@@ -209,8 +224,10 @@ export default function Home() {
       cancelled = true;
       clearInterval(t);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadResults 只讀 ref 與 setter
   }, [currentId, passcode, activeJobs]);
+  useEffect(() => {
+    jobsRef.current = jobs;
+  }, [jobs]);
 
   const busy =
     stage === "preparing" || stage === "transcribing" || stage === "recording";
@@ -439,6 +456,7 @@ export default function Home() {
         transcript: lines.join("\n"),
         minutes: "",
       });
+      await autoPipeline();
     }
   }
 
@@ -487,6 +505,7 @@ export default function Home() {
         transcript: lines.join("\n"),
         minutes: "",
       });
+      await autoPipeline();
     }
   }
 
@@ -566,7 +585,10 @@ export default function Home() {
     }
     if (L.lines.length > 0) {
       setStage("transcribed");
-      if (idRef.current) await saveNow({ duration_seconds: durationSeconds });
+      if (idRef.current) {
+        await saveNow({ duration_seconds: durationSeconds });
+        await autoPipeline();
+      }
     } else {
       setStage("idle");
       setError((e) => e || "沒有辨識到任何語音內容。");
@@ -719,6 +741,37 @@ export default function Home() {
     void startJob("mindmap", "", buildMindmapPrompt({ title, transcript, minutes }));
   }
 
+  function changePipeline(s: PipelineSettings) {
+    setPipeline(s);
+    writeStored(PIPELINE_KEY, JSON.stringify(s));
+  }
+
+  /** 一鍵全自動：伺服器依序排「校正錯字 → 會議紀錄 → 翻譯 → 心智圖」，每步完成後自動接下一步。 */
+  async function runPipeline() {
+    setError("");
+    let id = idRef.current;
+    if (!id) id = await saveNow({ title, meeting_date: date, notes, transcript, language });
+    else if (Object.keys(pendingSave.current).length > 0) id = await saveNow({}); // 先存好手動改的逐字稿
+    if (!id) return;
+    try {
+      const job = await meetingsApi.startPipeline(passcode, id, {
+        proofread: pipeline.proofread,
+        minutes: pipeline.minutes,
+        template,
+        translateLang: pipeline.translateLang,
+        mindmap: pipeline.mindmap,
+      });
+      setJobs((list) => [job, ...list.filter((j) => j.id !== job.id)]);
+    } catch (err) {
+      setError(`排入 homeserver 失敗：${(err as Error).message}`);
+    }
+  }
+
+  /** 轉完逐字稿後：有勾「自動執行」而且 homeserver 可用，就直接開始。 */
+  async function autoPipeline() {
+    if (pipeline.auto && homeserver.enabled && pipelineHasSteps(pipeline) && idRef.current) await runPipeline();
+  }
+
   async function cancelJob(job: JobRow) {
     if (!currentId) return;
     try {
@@ -748,6 +801,10 @@ export default function Home() {
       /* 使用者可以重新開啟這筆紀錄 */
     }
   }
+
+  useEffect(() => {
+    loadResultsRef.current = loadResults;
+  });
 
   // ---- 匯出 ----
 
@@ -1062,6 +1119,14 @@ export default function Home() {
               )}
             </div>
 
+            {homeserver.enabled && (
+              <PipelinePanel
+                settings={pipeline}
+                onChange={changePipeline}
+                onRun={() => void runPipeline()}
+                canRun={!!transcript.trim() && !busy && !!passcode}
+              />
+            )}
             {stage === "preparing" && <p className="text-sm text-muted">正在讀取與轉換音檔…</p>}
             {stage === "transcribing" && progress.total === 0 && (
               <p className="text-sm text-muted">整場錄音辨識中（含說話者標註），長的會議可能要一兩分鐘…</p>

@@ -97,6 +97,11 @@ const SHARES = `CREATE TABLE IF NOT EXISTS shares (
   created_at TEXT NOT NULL
 )`;
 
+// 已經建好的資料表要加欄位：ALTER TABLE 重複執行會因「欄位已存在」失敗，忽略即可。
+const MIGRATIONS = [
+  "ALTER TABLE jobs ADD COLUMN chain TEXT NOT NULL DEFAULT ''", // 一鍵全自動：後續步驟（lib/pipeline.ts）
+];
+
 let schemaReady: Promise<void> | null = null;
 
 export async function getDb(): Promise<D1Database> {
@@ -105,7 +110,9 @@ export async function getDb(): Promise<D1Database> {
   if (!schemaReady) {
     schemaReady = env.DB.batch(
       [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES].map((sql) => env.DB.prepare(sql)),
-    ).then(() => undefined);
+    ).then(async () => {
+      for (const sql of MIGRATIONS) await env.DB.prepare(sql).run().catch(() => {});
+    });
     schemaReady.catch(() => {
       schemaReady = null; // 下次請求再試一次
     });

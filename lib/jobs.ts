@@ -6,7 +6,8 @@
 // 訂閱額度用完時 homeserver 回報 retry，工作回到佇列、延後再試，所以 homeserver 重開也不會掉工作。
 
 import { timingSafeEqual } from "./auth";
-import { getDb, saveOutput } from "./db";
+import { getDb, getMeeting, saveOutput } from "./db";
+import { buildStep, pipelineSteps, type PipelineChain, type PipelineOptions } from "./pipeline";
 
 export type JobKind = "minutes" | "translation" | "mindmap" | "proofread";
 export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap", "proofread"];
@@ -40,6 +41,7 @@ export async function createJob(
   kind: JobKind,
   variant: string,
   prompt: string,
+  chain: PipelineChain | null = null,
 ): Promise<JobRow | null> {
   const db = await getDb();
   const exists = await db.prepare("SELECT 1 FROM meetings WHERE id = ?").bind(meetingId).first();
@@ -60,8 +62,8 @@ export async function createJob(
   }
   const id = crypto.randomUUID();
   await db
-    .prepare("INSERT INTO jobs (id, meeting_id, kind, variant, prompt, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(id, meetingId, kind, variant, prompt, now)
+    .prepare("INSERT INTO jobs (id, meeting_id, kind, variant, prompt, chain, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, meetingId, kind, variant, prompt, chain && chain.steps.length ? JSON.stringify(chain) : "", now)
     .run();
   return db.prepare(`SELECT ${PUBLIC_COLUMNS} FROM jobs WHERE id = ?`).bind(id).first<JobRow>();
 }
@@ -121,10 +123,32 @@ export async function runnerLastSeen(): Promise<number | null> {
   return row ? Number(row.value) : null;
 }
 
-/** homeserver 交回結果：存進會議，工作標成完成。 */
+/** 一鍵全自動：從第一個有內容可做的步驟開始排。 */
+export async function startPipeline(meetingId: string, options: PipelineOptions): Promise<JobRow | null> {
+  const m = await getMeeting(meetingId);
+  if (!m) return null;
+  return enqueueNextStep(meetingId, { steps: pipelineSteps(options), options });
+}
+
+async function enqueueNextStep(meetingId: string, chain: PipelineChain): Promise<JobRow | null> {
+  const m = await getMeeting(meetingId);
+  if (!m) return null;
+  const steps = [...chain.steps];
+  while (steps.length) {
+    const step = steps.shift()!;
+    const built = buildStep(step, m, chain.options);
+    if (built) return createJob(meetingId, built.kind, built.variant, built.prompt, { steps, options: chain.options });
+  }
+  return null;
+}
+
+/** homeserver 交回結果：存進會議，工作標成完成；如果是一鍵全自動，接著排下一步。 */
 export async function completeJob(jobId: string, output: string): Promise<JobRow | null> {
   const db = await getDb();
-  const job = await db.prepare(`SELECT ${PUBLIC_COLUMNS} FROM jobs WHERE id = ?`).bind(jobId).first<JobRow>();
+  const job = await db
+    .prepare(`SELECT ${PUBLIC_COLUMNS}, chain FROM jobs WHERE id = ?`)
+    .bind(jobId)
+    .first<JobRow & { chain: string }>();
   if (!job) return null;
   const text = stripFence(output);
   if (job.kind === "minutes") await saveMinutesResult(db, job.meeting_id, text);
@@ -134,7 +158,16 @@ export async function completeJob(jobId: string, output: string): Promise<JobRow
     .prepare("UPDATE jobs SET status = 'done', error = '', finished_at = ? WHERE id = ?")
     .bind(Date.now(), jobId)
     .run();
-  return { ...job, status: "done" };
+  if (job.chain) {
+    try {
+      await enqueueNextStep(job.meeting_id, JSON.parse(job.chain) as PipelineChain);
+    } catch (err) {
+      console.error("pipeline next step failed", err);
+    }
+  }
+  const { chain: _chain, ...row } = job;
+  void _chain;
+  return { ...row, status: "done" };
 }
 
 /** homeserver 回報失敗。retry=true（例如訂閱額度用完）就延後放回佇列。 */
