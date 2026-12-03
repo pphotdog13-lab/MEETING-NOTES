@@ -9,6 +9,8 @@ import { getGlossary } from "@/lib/glossary-store";
 // 請求本體就是音檔本身（Content-Type 為音檔格式），參數放在網址上。
 
 const MODEL = "@cf/deepgram/nova-3";
+/** 試出來可以用的中文代碼（見下方說明）。 */
+let workingZhCode: string | undefined;
 const MAX_BYTES = 95 * 1024 * 1024; // Workers 請求本體上限約 100 MB
 
 export async function POST(request: Request) {
@@ -26,23 +28,45 @@ export async function POST(request: Request) {
   if (!request.body) return Response.json({ error: "沒有收到音訊" }, { status: 400 });
 
   const language = new URL(request.url).searchParams.get("language") ?? "zh";
-  const dgLanguage = language === "zh" ? "zh-TW" : language === "auto" ? undefined : language;
+  // Nova-3 支援的中文代碼沒有公開清單（zh-TW 會回 8007「No such model/language」），
+  // 所以依序試，記住第一個成功的（同一個 Worker 執行個體之後直接用）。
+  const candidates: (string | undefined)[] =
+    language === "zh"
+      ? [...new Set([workingZhCode, "zh-TW", "zh", "zh-CN", "zh-Hant", "multi"].filter(Boolean))]
+      : [language === "auto" ? undefined : language];
+
+  // 要能重試就得把音檔先讀進記憶體（串流只能讀一次）
+  const audio = new Uint8Array(await new Response(request.body).arrayBuffer());
 
   const { env } = getCloudflareContext();
-  let raw: DgResponse;
-  try {
-    raw = (await env.AI.run(MODEL, {
-      audio: { body: request.body, contentType },
-      diarize: true,
-      punctuate: true,
-      smart_format: true,
-      utterances: true,
-      ...(dgLanguage ? { language: dgLanguage } : { detect_language: true }),
-    })) as DgResponse;
-  } catch (err) {
-    console.error("nova-3 failed", err);
+  let raw: DgResponse | null = null;
+  let lastError = "";
+  for (const code of candidates) {
+    try {
+      raw = (await env.AI.run(MODEL, {
+        audio: { body: new Response(audio).body!, contentType },
+        diarize: true,
+        punctuate: true,
+        smart_format: true,
+        utterances: true,
+        ...(code ? { language: code } : { detect_language: true }),
+      })) as DgResponse;
+      if (language === "zh" && code) workingZhCode = code;
+      break;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      console.error(`nova-3 failed (language=${code ?? "detect"})`, lastError);
+      if (!/8007|No such model\/language/i.test(lastError)) break; // 不是語言代碼的問題，就不用再試
+    }
+  }
+  if (!raw) {
+    const unsupported = /8007|No such model\/language/i.test(lastError);
     return Response.json(
-      { error: `說話者辨識失敗：${err instanceof Error ? err.message : String(err)}` },
+      {
+        error: unsupported
+          ? "說話者辨識（Nova-3）目前不支援這個語言。請把辨識引擎改回 Whisper（沒有說話者標籤，但中文比較準）。"
+          : `說話者辨識失敗：${lastError}`,
+      },
       { status: 502 },
     );
   }
