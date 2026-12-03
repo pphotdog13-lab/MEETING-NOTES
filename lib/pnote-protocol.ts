@@ -34,12 +34,22 @@ export const Commands = {
   buttonStopAck: () => [0x03, 0x04, 0x01],
   buttonPauseAck: () => [0x03, 0x06, 0x01],
   buttonContinueAck: () => [0x03, 0x08, 0x01],
+  /** 檔案清單：回覆是類別 2 指令 1（可能好幾個封包），最後是類別 2 指令 0x12。 */
+  getAudioList: () => [0x02, 0x00],
+  /** 下載檔案：[02 02][起始位置 u32 LE][檔名 UTF-8]。回覆 2/03 開始、2/04 資料、2/05 結束；不用逐包回覆。 */
+  getFileData: (name: string, offset = 0) => [0x02, 0x02, ...u32le(offset), ...new TextEncoder().encode(name)],
+  /** 中斷下載。 */
+  stopFileInput: () => [0x02, 0x07, 0x00],
   /** 同步時間：[00 00][年 低][年 高][月][日][時][分][秒]（送這個時序號歸零）。 */
   syncTime: (d: Date) => {
     const y = d.getFullYear();
     return [0x00, 0x00, y & 0xff, (y >> 8) & 0xff, d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()];
   },
 } as const;
+
+function u32le(n: number): number[] {
+  return [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff];
+}
 
 export function crc16Xmodem(bytes: Uint8Array): number {
   let crc = 0;
@@ -74,6 +84,8 @@ export interface ParsedFrame {
   /** 第 8 個 byte 之後的資料。 */
   data: Uint8Array;
   crcOk: boolean;
+  /** 整筆通知（檔案清單要用整筆的長度來算檔名欄位寬度）。 */
+  raw: Uint8Array;
 }
 
 /** 解析一筆通知（錄音筆每次通知就是一個完整封包）。不是本協定的封包回傳 null。 */
@@ -86,7 +98,14 @@ export function parseFrame(bytes: Uint8Array): ParsedFrame | null {
   crcInput[1] = bytes[5];
   crcInput.set(body, 2);
   const crc = bytes[2] | (bytes[3] << 8);
-  return { type: bytes[6], cmd: bytes[7], data: bytes.subarray(8, 6 + len), crcOk: crc === crc16Xmodem(crcInput) };
+  return { type: bytes[6], cmd: bytes[7], data: bytes.subarray(8, 6 + len), crcOk: crc === crc16Xmodem(crcInput), raw: bytes };
+}
+
+/** 錄音筆裡的一個檔案。time、size 的單位 SDK 沒寫清楚，size 推測是 bytes。 */
+export interface DeviceFile {
+  name: string;
+  time: number;
+  size: number;
 }
 
 export type DeviceEvent =
@@ -98,6 +117,11 @@ export type DeviceEvent =
   | { kind: "button"; action: "start" | "stop" | "pause" | "continue" }
   | { kind: "version"; version: string }
   | { kind: "sn"; sn: string }
+  | { kind: "fileList"; files: DeviceFile[] }
+  | { kind: "fileListEnd" }
+  | { kind: "fileStart"; name: string }
+  | { kind: "fileData"; data: Uint8Array }
+  | { kind: "fileEnd"; status: number }
   | { kind: "unknown"; type: number; cmd: number; data: Uint8Array };
 
 const decoder = new TextDecoder();
@@ -107,6 +131,14 @@ const text = (d: Uint8Array) => decoder.decode(d).replace(/\0+$/, "").trim();
 export function interpretFrame(f: ParsedFrame): DeviceEvent {
   if (f.type === DataType.PCM && f.cmd === 1) return { kind: "audio", data: f.data };
   if (f.type === DataType.PCM && f.cmd === 0) return { kind: "recordFile", name: text(f.data) };
+  if (f.type === DataType.FILE) {
+    if (f.cmd === 1) return { kind: "fileList", files: parseFileList(f.raw) };
+    if (f.cmd === 0x12) return { kind: "fileListEnd" };
+    if (f.cmd === 3) return { kind: "fileStart", name: text(f.raw.subarray(8)) };
+    // SDK 用整筆通知的長度（不是封包裡的長度欄位）來取資料
+    if (f.cmd === 4) return { kind: "fileData", data: f.raw.subarray(8) };
+    if (f.cmd === 5) return { kind: "fileEnd", status: f.raw[8] ?? 0 };
+  }
   if (f.type === DataType.CONTROL && f.cmd === 4) {
     const v = f.data[0] ?? 0;
     return { kind: "battery", percent: Math.min(v, 100), charging: v === 110 };
@@ -123,6 +155,29 @@ export function interpretFrame(f: ParsedFrame): DeviceEvent {
     return { kind: "button", action };
   }
   return { kind: "unknown", type: f.type, cmd: f.cmd, data: f.data };
+}
+
+/**
+ * 檔案清單（對照 SDK 的 FileListResponseInstruct）：
+ *   [8..11] 檔案數（big-endian）
+ *   每個檔案：時間 u32 BE、大小 u32 BE、檔名（固定 20 bytes；封包比較長時，多出來的平均分給每個檔名）
+ * 檔名裡沒有 "opus" 時，SDK 會在後面補 "opus"（韌體把長檔名截在 20 bytes），這裡照做，下載時才對得上。
+ */
+export function parseFileList(raw: Uint8Array): DeviceFile[] {
+  if (raw.length < 12) return [];
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const count = view.getUint32(8, false);
+  if (count === 0 || count * 28 + 12 > raw.length) return [];
+  const slot = 20 + Math.floor((raw.length - (count * 28 + 12)) / count);
+  const files: DeviceFile[] = [];
+  for (let i = 0; i < count; i++) {
+    const off = 12 + i * (8 + slot);
+    let name = text(raw.subarray(off + 8, off + 8 + slot));
+    if (!name) continue;
+    if (!name.includes("opus")) name += "opus";
+    files.push({ name, time: view.getUint32(off, false), size: view.getUint32(off + 4, false) });
+  }
+  return files;
 }
 
 /**

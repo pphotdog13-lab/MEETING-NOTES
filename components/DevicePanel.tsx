@@ -5,7 +5,8 @@ import { formatTimestamp, TARGET_SAMPLE_RATE } from "@/lib/audio-prep";
 import { packetsToOggOpus } from "@/lib/device-opus";
 import { LiveChunker } from "@/lib/live-chunker";
 import { isWebBluetoothAvailable, PNoteDevice } from "@/lib/pnote-ble";
-import { OpusPacketAssembler, type DeviceEvent } from "@/lib/pnote-protocol";
+import { saveBlob } from "@/lib/download";
+import { OpusPacketAssembler, type DeviceEvent, type DeviceFile } from "@/lib/pnote-protocol";
 
 // 「🔵 錄音筆」：用藍牙直接連錄音筆，錄音時即時收音訊，每 chunkSeconds 秒交出一段去辨識（跟手機錄音同一套流程）。
 
@@ -20,7 +21,22 @@ interface Props {
   onChunk: (pcm: Float32Array, startSeconds: number, index: number) => void;
   onMark: (seconds: number) => void;
   onStop: (durationSeconds: number, recording: Blob | null) => void;
+  /** 從錄音筆下載的檔案（要轉逐字稿）。 */
+  onFile: (file: File) => void;
   onError: (message: string) => void;
+}
+
+/** 錄音筆的 Opus：40 bytes／20 ms，每秒 2000 bytes。 */
+const DEVICE_BYTES_PER_SECOND = 2000;
+const LIST_IDLE_MS = 2500; // 清單封包停了這麼久就當作收完（以防錄音筆沒送結束封包）
+const FILE_IDLE_MS = 10_000; // 下載中這麼久沒收到資料就收尾
+
+function localFileName(name: string): string {
+  return /\.opus$/i.test(name) ? name : `${name.replace(/\.?opus$/i, "")}.opus`;
+}
+
+function formatSize(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 interface Decoder {
@@ -30,7 +46,7 @@ interface Decoder {
 
 const hex = (b: Uint8Array) => Array.from(b.subarray(0, 24), (x) => x.toString(16).padStart(2, "0")).join(" ") + (b.length > 24 ? ` …(${b.length})` : "");
 
-export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, onMark, onStop, onError }: Props) {
+export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, onMark, onStop, onFile, onError }: Props) {
   const [supported, setSupported] = useState(true);
   const [conn, setConn] = useState<Conn>("idle");
   const [rec, setRec] = useState<Rec>("idle");
@@ -42,6 +58,24 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
   const [download, setDownload] = useState<{ url: string; name: string } | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [showLog, setShowLog] = useState(false);
+  const [deviceName, setDeviceName] = useState("");
+  const [files, setFiles] = useState<DeviceFile[] | null>(null);
+  const [listing, setListing] = useState(false);
+  const [fileDl, setFileDl] = useState<{ name: string; size: number; received: number } | null>(null);
+  // 檔案清單與下載的進行狀態（通知事件裡要讀最新值，所以放 ref）
+  const fx = useRef({
+    listing: false,
+    files: [] as DeviceFile[],
+    listTimer: null as ReturnType<typeof setTimeout> | null,
+    active: false,
+    name: "",
+    size: 0,
+    then: "transcribe" as "transcribe" | "save",
+    chunks: [] as Uint8Array[],
+    received: 0,
+    idleTimer: null as ReturnType<typeof setTimeout> | null,
+    lastUi: 0, // 收到的資料包數，用來節流畫面更新
+  });
 
   const dev = useRef<PNoteDevice | null>(null);
   const r = useRef({
@@ -52,9 +86,9 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
     all: [] as Uint8Array[],
     chunker: null as LiveChunker | null,
   });
-  const callbacks = useRef({ onStart, onChunk, onMark, onStop, onError });
+  const callbacks = useRef({ onStart, onChunk, onMark, onStop, onFile, onError });
   useEffect(() => {
-    callbacks.current = { onStart, onChunk, onMark, onStop, onError };
+    callbacks.current = { onStart, onChunk, onMark, onStop, onFile, onError };
   });
 
   useEffect(() => {
@@ -113,6 +147,34 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       case "deviceState":
         setDeviceBusy(e.recording);
         break;
+      case "fileList": {
+        const f = fx.current;
+        if (!f.listing) break;
+        f.files.push(...e.files);
+        if (f.listTimer) clearTimeout(f.listTimer);
+        f.listTimer = setTimeout(finishList, LIST_IDLE_MS);
+        break;
+      }
+      case "fileListEnd":
+        finishList();
+        break;
+      case "fileData": {
+        const f = fx.current;
+        if (!f.active) return;
+        f.chunks.push(e.data.slice());
+        f.received += e.data.length;
+        if (f.idleTimer) clearTimeout(f.idleTimer);
+        f.idleTimer = setTimeout(() => finishDownload("idle"), FILE_IDLE_MS);
+        // 每 16 包更新一次畫面就夠了
+        if (++f.lastUi % 16 === 1) {
+          setFileDl({ name: f.name, size: f.size, received: f.received });
+        }
+        return; // 資料封包很多，不寫進除錯紀錄
+      }
+      case "fileEnd":
+        addLog(`← fileEnd status=${e.status}（收到 ${fx.current.received} bytes）`);
+        finishDownload("end");
+        return;
       case "button":
         // 錄音筆上的按鍵：App 要回覆同意，錄音筆才會動作。
         if (e.action === "start" && !s.recording) void start(true);
@@ -125,7 +187,9 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       `← ${e.kind}` +
         (e.kind === "unknown" ? ` type=${e.type} cmd=${e.cmd} ${hex(e.data)}` : "") +
         (e.kind === "recordFile" ? ` ${e.name}` : "") +
-        (e.kind === "battery" ? ` ${e.percent}%` : ""),
+        (e.kind === "battery" ? ` ${e.percent}%` : "") +
+        (e.kind === "fileList" ? ` ${e.files.map((f) => `${f.name}(t=${f.time},s=${f.size})`).join(", ")}` : "") +
+        (e.kind === "fileStart" ? ` ${e.name}` : ""),
     );
   }
 
@@ -142,13 +206,15 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
         }
       },
       onLog: (dir, bytes) => {
-        if (dir === "out" || bytes[6] !== 1 || bytes[7] !== 1) addLog(`${dir === "out" ? "→" : "←"} ${hex(bytes)}`);
+        const bulk = (bytes[6] === 1 && bytes[7] === 1) || (bytes[6] === 2 && bytes[7] === 4);
+        if (dir === "out" || !bulk) addLog(`${dir === "out" ? "→" : "←"} ${hex(bytes)}`);
       },
     });
     dev.current = d;
     try {
       await d.connect(showAll);
       setConn("connected");
+      setDeviceName(d.name);
       addLog(`已連線：${d.name}`);
     } catch (err) {
       setConn("idle");
@@ -234,6 +300,93 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
     callbacks.current.onStop(duration, recording);
   }
 
+  // ---- 錄音筆裡的檔案 ----
+
+  async function listFiles() {
+    const d = dev.current;
+    if (!d) return;
+    const f = fx.current;
+    f.listing = true;
+    f.files = [];
+    setListing(true);
+    if (f.listTimer) clearTimeout(f.listTimer);
+    f.listTimer = setTimeout(finishList, 8000); // 完全沒回應
+    try {
+      await d.listFiles();
+    } catch (err) {
+      f.listing = false;
+      setListing(false);
+      callbacks.current.onError(`讀不到錄音筆的檔案清單：${(err as Error).message}`);
+    }
+  }
+
+  function finishList() {
+    const f = fx.current;
+    if (!f.listing) return;
+    f.listing = false;
+    if (f.listTimer) clearTimeout(f.listTimer);
+    // 同一個檔名只留一筆；檔名是日期時間，倒過來排就是最新的在上面
+    const unique = [...new Map(f.files.map((x) => [x.name, x])).values()];
+    setFiles(unique.sort((a, b) => b.name.localeCompare(a.name)));
+    setListing(false);
+  }
+
+  async function downloadFile(file: DeviceFile, then: "transcribe" | "save") {
+    const d = dev.current;
+    const f = fx.current;
+    if (!d || f.active) return;
+    Object.assign(f, { active: true, name: file.name, size: file.size, then, chunks: [], received: 0, lastUi: 0 });
+    setFileDl({ name: file.name, size: file.size, received: 0 });
+    if (f.idleTimer) clearTimeout(f.idleTimer);
+    f.idleTimer = setTimeout(() => finishDownload("idle"), FILE_IDLE_MS);
+    try {
+      await d.downloadFile(file.name, 0);
+    } catch (err) {
+      f.active = false;
+      setFileDl(null);
+      callbacks.current.onError(`下載失敗：${(err as Error).message}`);
+    }
+  }
+
+  async function cancelDownload() {
+    const f = fx.current;
+    f.active = false;
+    if (f.idleTimer) clearTimeout(f.idleTimer);
+    setFileDl(null);
+    await dev.current?.stopDownload().catch(() => {});
+  }
+
+  function finishDownload(reason: "end" | "idle") {
+    const f = fx.current;
+    if (!f.active) return;
+    f.active = false;
+    if (f.idleTimer) clearTimeout(f.idleTimer);
+    setFileDl(null);
+    if (f.received === 0) {
+      callbacks.current.onError("錄音筆沒有傳檔案過來。請打開下面的「除錯紀錄」，按「複製」貼給開發者。");
+      return;
+    }
+    if (reason === "idle") {
+      void dev.current?.stopDownload().catch(() => {});
+      if (f.size > 0 && f.received < f.size * 0.95) {
+        callbacks.current.onError(
+          `檔案沒有傳完（${formatSize(f.received)} / ${formatSize(f.size)}），先用已收到的部分。可以再下載一次試試。`,
+        );
+      }
+    }
+    const bytes = new Uint8Array(f.received);
+    let off = 0;
+    for (const c of f.chunks) {
+      bytes.set(c, off);
+      off += c.length;
+    }
+    f.chunks = [];
+    addLog(`下載完成：${f.name}，${bytes.length} bytes（${reason === "end" ? "錄音筆通知結束" : "閒置收尾"}）`);
+    const file = new File([bytes], localFileName(f.name), { type: "audio/ogg" });
+    if (f.then === "save") saveBlob(file, file.name);
+    else callbacks.current.onFile(file);
+  }
+
   if (!supported) {
     return (
       <div className="rounded-lg border border-border px-4 py-5 text-sm text-muted">
@@ -267,7 +420,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
         ) : (
           <>
             <span className="text-sm">
-              🔵 {dev.current?.name}
+              🔵 {deviceName}
               {battery && <span className="ml-2 text-muted">電量 {battery}</span>}
             </span>
             {!active ? (
@@ -318,7 +471,9 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
         </p>
       )}
       {active && (
-        <p className="text-xs text-muted">錄音中：錄音筆的聲音會即時傳到這裡，每 1 分鐘自動辨識一次。也可以直接按錄音筆上的按鍵暫停／停止。</p>
+        <p className="text-xs text-muted">
+          錄音中：錄音筆的聲音會即時傳到這裡，約每 {chunkSeconds} 秒自動辨識一次。也可以直接按錄音筆上的按鍵暫停／停止。
+        </p>
       )}
       {noAudio && (
         <p className="text-sm text-danger">
@@ -334,13 +489,77 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
         </p>
       )}
 
+      {conn === "connected" && !active && (
+        <div className="space-y-2 border-t border-border pt-3 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">📂 錄音筆裡的檔案</span>
+            <button
+              onClick={listFiles}
+              disabled={listing || !!fileDl}
+              className="rounded-md border border-border px-3 py-1 disabled:opacity-40"
+            >
+              {listing ? "讀取中…" : files ? "重新整理" : "讀取檔案清單"}
+            </button>
+          </div>
+          {fileDl && (
+            <div className="space-y-1">
+              <p className="text-xs">
+                下載中：{fileDl.name}　{formatSize(fileDl.received)}
+                {fileDl.size > 0 && ` / ${formatSize(fileDl.size)}`}
+                <button onClick={cancelDownload} className="ml-2 underline">
+                  取消
+                </button>
+              </p>
+              {fileDl.size > 0 && (
+                <div className="h-2 overflow-hidden rounded bg-background">
+                  <div
+                    className="h-full bg-accent transition-all"
+                    style={{ width: `${Math.min(100, (fileDl.received / fileDl.size) * 100)}%` }}
+                  />
+                </div>
+              )}
+              <p className="text-xs text-muted">藍牙傳輸比較慢，1 小時的錄音約 7 MB，可能要幾分鐘；請讓錄音筆靠近、別關掉這頁。</p>
+            </div>
+          )}
+          {files && files.length === 0 && <p className="text-xs text-muted">錄音筆裡沒有檔案（或讀不到清單，可以看除錯紀錄）。</p>}
+          {files && files.length > 0 && (
+            <ul className="max-h-64 divide-y divide-border overflow-auto rounded-md border border-border">
+              {files.map((f) => (
+                <li key={f.name} className="flex flex-wrap items-center gap-2 px-3 py-2">
+                  <span className="min-w-0 flex-1 break-all font-mono text-xs">{f.name}</span>
+                  {f.size > 0 && (
+                    <span className="text-xs text-muted">
+                      {formatSize(f.size)}・約 {formatTimestamp(f.size / DEVICE_BYTES_PER_SECOND)}
+                    </span>
+                  )}
+                  <button
+                    onClick={() => downloadFile(f, "transcribe")}
+                    disabled={disabled || !!fileDl}
+                    className="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-40"
+                  >
+                    轉逐字稿
+                  </button>
+                  <button
+                    onClick={() => downloadFile(f, "save")}
+                    disabled={!!fileDl}
+                    className="rounded-md border border-border px-2.5 py-1 text-xs disabled:opacity-40"
+                  >
+                    存到這台裝置
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <details open={showLog} onToggle={(e) => setShowLog((e.target as HTMLDetailsElement).open)} className="text-xs">
         <summary className="cursor-pointer text-muted">除錯紀錄（{log.length}）</summary>
         <div className="mt-2 flex gap-2">
           <button onClick={() => navigator.clipboard.writeText(log.join("\n"))} className="rounded border border-border px-2 py-0.5">
             複製
           </button>
-          <span className="text-muted">已收到音訊 {r.current.all.length} 包</span>
+          <span className="text-muted">已收到音訊 {Math.round(elapsed / 0.02)} 包</span>
         </div>
         <pre className="mt-2 max-h-48 overflow-auto rounded bg-background p-2 font-mono text-[11px] leading-snug">{log.join("\n")}</pre>
       </details>

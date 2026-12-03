@@ -115,6 +115,9 @@ export class PNoteDevice {
   pauseRecord = () => this.send(Commands.pauseRecord());
   continueRecord = () => this.send(Commands.continueRecord());
   getBattery = () => this.send(Commands.getBattery());
+  listFiles = () => this.send(Commands.getAudioList());
+  downloadFile = (name: string, offset = 0) => this.send(Commands.getFileData(name, offset));
+  stopDownload = () => this.send(Commands.stopFileInput());
 
   private onNotify = (e: Event) => {
     const value = (e.target as BluetoothRemoteGATTCharacteristic).value;

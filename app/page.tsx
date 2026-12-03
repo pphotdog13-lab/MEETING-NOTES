@@ -89,7 +89,8 @@ function todayString(): string {
 
 /** 錄音筆檔名像 call_2026-12-01_09-41-32.opus，從裡面抓日期。 */
 function dateFromFileName(name: string): string | null {
-  const m = name.match(/(\d{4})[-_](\d{2})[-_](\d{2})/);
+  // call_2026-12-01_09-41-32.opus、20261201-094437.opus（錄音筆藍牙清單裡的檔名）
+  const m = name.match(/(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?=\D|$|\d{6}(?!\d))/);
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
 
@@ -410,10 +411,14 @@ export default function Home() {
     return { lines, text: data.text };
   }
 
-  async function transcribe() {
-    if (!file) return;
+  /** f：直接指定檔案（例如從錄音筆下載的），不用等 setFile 生效。 */
+  async function transcribe(f?: File) {
+    const src = f ?? file;
+    if (!src) return;
+    const srcTitle = f ? f.name.replace(/\.[^.]+$/, "") : title || src.name.replace(/\.[^.]+$/, "");
+    const srcDate = f ? (dateFromFileName(f.name) ?? date) : date;
     if (engine === "nova3") {
-      await diarize(file, file.name);
+      await diarize(src, src.name, { title: srcTitle, date: srcDate });
       return;
     }
     setError("");
@@ -425,7 +430,7 @@ export default function Home() {
     let total = 0;
     try {
       setStage("preparing");
-      const prepared = await prepareAudio(file);
+      const prepared = await prepareAudio(src);
       total = prepared.durationSeconds;
       setDuration(total);
       setProgress({ done: 0, total: prepared.chunkCount, seconds: total });
@@ -451,9 +456,9 @@ export default function Home() {
     // 有內容就存進歷史紀錄（中途停止的也存，免得白跑）。
     if (lines.length > 0) {
       await saveNow({
-        title: title || file.name.replace(/\.[^.]+$/, ""),
-        meeting_date: date,
-        file_name: file.name,
+        title: srcTitle,
+        meeting_date: srcDate,
+        file_name: src.name,
         duration_seconds: total,
         language,
         notes,
@@ -464,9 +469,15 @@ export default function Home() {
     }
   }
 
+  /** 從錄音筆用藍牙下載的檔案：當成新的上傳檔案，直接開始轉逐字稿。 */
+  function onDeviceFile(f: File) {
+    pickFile(f);
+    void transcribe(f);
+  }
+
   // ---- 說話者標註（Nova-3，整檔一次送） ----
 
-  async function diarize(audio: Blob, sourceName: string) {
+  async function diarize(audio: Blob, sourceName: string, meta?: { title: string; date: string }) {
     setError("");
     setMinutes("");
     setStage("transcribing");
@@ -501,9 +512,9 @@ export default function Home() {
     }
     if (lines.length > 0) {
       await saveNow({
-        title: title || sourceName.replace(/\.[^.]+$/, ""),
-        meeting_date: date,
-        file_name: file?.name ?? fileName,
+        title: meta?.title ?? (title || sourceName.replace(/\.[^.]+$/, "")),
+        meeting_date: meta?.date ?? date,
+        file_name: meta ? sourceName : (file?.name ?? fileName),
         language,
         notes,
         transcript: lines.join("\n"),
@@ -976,6 +987,7 @@ export default function Home() {
                     onChunk={onRecordChunk}
                     onMark={onRecordMark}
                     onStop={onRecordStop}
+                    onFile={onDeviceFile}
                     onError={setError}
                   />
                 ) : mode === "record" ? (
@@ -1088,7 +1100,7 @@ export default function Home() {
             <div className="flex flex-wrap items-center gap-3">
               {mode === "upload" && !fromHistory && (
                 <button
-                  onClick={transcribe}
+                  onClick={() => void transcribe()}
                   disabled={!file || !passcode || busy}
                   className="rounded-md bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-40"
                 >
