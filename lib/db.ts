@@ -107,9 +107,20 @@ const QUESTIONS = `CREATE TABLE IF NOT EXISTS questions (
   created_at INTEGER NOT NULL
 )`;
 
+// 交給 homeserver 本機 Whisper 的錄音檔（lib/home-transcribe.ts），每塊 1 MB、base64，辨識完就刪。
+const AUDIO_PARTS = `CREATE TABLE IF NOT EXISTS audio_parts (
+  upload_id TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  meeting_id TEXT NOT NULL,
+  data TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (upload_id, idx)
+)`;
+
 // 已經建好的資料表要加欄位：ALTER TABLE 重複執行會因「欄位已存在」失敗，忽略即可。
 const MIGRATIONS = [
   "ALTER TABLE jobs ADD COLUMN chain TEXT NOT NULL DEFAULT ''", // 一鍵全自動：後續步驟（lib/pipeline.ts）
+  "ALTER TABLE jobs ADD COLUMN progress REAL NOT NULL DEFAULT 0", // 本機 Whisper 的進度（0～1）
 ];
 
 let schemaReady: Promise<void> | null = null;
@@ -119,7 +130,7 @@ export async function getDb(): Promise<D1Database> {
   if (!env.DB) throw new Error("找不到 D1 資料庫（wrangler.jsonc 的 DB binding）");
   if (!schemaReady) {
     schemaReady = env.DB.batch(
-      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES, QUESTIONS].map((sql) => env.DB.prepare(sql)),
+      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES, QUESTIONS, AUDIO_PARTS].map((sql) => env.DB.prepare(sql)),
     ).then(async () => {
       for (const sql of MIGRATIONS) await env.DB.prepare(sql).run().catch(() => {});
     });
@@ -246,6 +257,7 @@ export async function deleteMeeting(id: string): Promise<boolean> {
     db.prepare("DELETE FROM outputs WHERE meeting_id = ?").bind(id),
     db.prepare("DELETE FROM jobs WHERE meeting_id = ?").bind(id),
     db.prepare("DELETE FROM shares WHERE meeting_id = ?").bind(id),
+    db.prepare("DELETE FROM audio_parts WHERE meeting_id = ?").bind(id),
   ]);
   return (result.meta.changes ?? 0) > 0;
 }

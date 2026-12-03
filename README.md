@@ -5,6 +5,7 @@
 - **語音轉文字**：Cloudflare Workers AI（記在 Cloudflare 帳號，不需要 OpenAI 帳號）
   - `@cf/openai/whisper-large-v3-turbo`：預設，切成 2 分鐘一段辨識，沒有說話者
   - `@cf/deepgram/nova-3`：標註說話者（測試中）。說話者編號只在同一次請求內一致，所以整場錄音一次送（上限約 95 MB）
+  - 🏠 homeserver 本機 Whisper：不花 Workers AI 額度，安裝見 [homeserver/README.md](homeserver/README.md)
 - **直接錄音**：瀏覽器麥克風，每 15～60 秒（可選，預設 20 秒，在安靜處切開）送一段給 Whisper（邊錄邊出字）；同時用 MediaRecorder 存一份壓縮錄音，給下載與說話者標註用
 - **會議紀錄、翻譯**：只用 Claude 訂閱、不用 Anthropic API。按「複製給 Claude 整理」或「複製給 Claude 翻譯」，把指示和內容貼到 claude.ai，再把結果貼回來存檔。
   翻譯支援 English／繁體中文／한국어／日本語，可以翻逐字稿或會議紀錄；結果存在 D1 的 `outputs` 表，與會議一起顯示、搜尋、刪除。
@@ -20,6 +21,10 @@
 - 匯出：.md、Word（.docx）、列印／PDF；心智圖可下載 SVG
 - 唯讀分享連結 `/share/{token}`：不用通行碼即可檢視，可選是否含逐字稿，隨時停止分享
 - 歷史紀錄：自動存檔、搜尋（含翻譯內容）、重新開啟
+- ⚡ 一鍵全自動：校正錯字 → 會議紀錄 → 翻譯 → 心智圖（homeserver 依序處理，可設成轉完逐字稿後自動開始）
+- 🔵 錄音筆藍牙：即時錄音邊錄邊轉；讀取錄音筆裡的檔案清單、下載後直接轉逐字稿
+- 💬 問會議問題：問「所有會議」或「這場會議」，由 homeserver 用 Claude 訂閱回答，問答紀錄會保留
+- ✉️ 寄給與會者：開 Gmail／郵件 App，主旨、內文（純文字）、收件人與線上版本連結都填好
 
 ## homeserver 自動處理（Claude 訂閱）
 
@@ -30,6 +35,8 @@
 - `POST /api/jobs/{id}/result`：交回 `{ output }`，或 `{ error, retry }`（`retry: true` 代表訂閱額度用完，工作延後放回佇列）
 - 領走 20 分鐘沒交回會自動放回佇列；排隊超過一天放棄
 - homeserver 每次領工作會更新心跳（最多每分鐘寫一次），網頁據此顯示是否在線
+- 一鍵全自動：工作帶著後續步驟（`jobs.chain`），完成時伺服器用最新內容組下一步、自動排入
+- 語音辨識工作（`transcribe`）只給 `?worker=whisper` 的本機 Whisper worker 領，claude-proxy 不會拿到；見 [homeserver/README.md](homeserver/README.md)
 
 ## 錄音筆檔案格式
 

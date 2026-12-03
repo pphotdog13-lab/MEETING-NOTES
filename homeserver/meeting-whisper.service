@@ -1,0 +1,20 @@
+# 會議紀錄網站的本機語音辨識 worker。
+# 安裝：見同資料夾的 README.md（把 YOUR_USER 換成你的使用者名稱）。
+[Unit]
+Description=meeting-notes local Whisper worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/meeting-whisper
+EnvironmentFile=/home/YOUR_USER/meeting-whisper/.env
+ExecStart=/home/YOUR_USER/meeting-whisper/.venv/bin/python -u /home/YOUR_USER/meeting-whisper/whisper_worker.py
+Restart=always
+RestartSec=30
+# 辨識很吃 CPU：讓它比 claude-proxy 等其他服務低優先
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

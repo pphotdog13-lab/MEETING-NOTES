@@ -7,6 +7,11 @@ export async function GET(request: Request) {
   if (denied) return denied;
   const enabled = Boolean(process.env.JOB_RUNNER_SECRET);
   return Response.json({
-    homeserver: { enabled, lastSeenAt: enabled ? await runnerLastSeen() : null },
+    homeserver: {
+      enabled,
+      lastSeenAt: enabled ? await runnerLastSeen("claude") : null,
+      // 本機 Whisper worker（homeserver/whisper_worker.py）
+      whisperLastSeenAt: enabled ? await runnerLastSeen("whisper") : null,
+    },
   });
 }

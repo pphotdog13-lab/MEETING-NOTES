@@ -26,6 +26,7 @@ import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio, staleBuildEr
 import {
   apiError,
   meetingsApi,
+  type HomeserverConfig,
   type JobKind,
   type JobRow,
   type Meeting,
@@ -51,9 +52,9 @@ import {
   type TranslateSource,
 } from "@/lib/translate-prompt";
 
-type Stage = "idle" | "preparing" | "transcribing" | "recording" | "transcribed" | "done";
+type Stage = "idle" | "preparing" | "uploading" | "transcribing" | "recording" | "transcribed" | "done";
 type InputMode = "upload" | "record" | "device";
-type Engine = "whisper" | "nova3";
+type Engine = "whisper" | "nova3" | "home";
 type SaveState = "none" | "saving" | "saved" | "error";
 
 interface Segment {
@@ -137,9 +138,10 @@ export default function Home() {
   const [translateLang, setTranslateLang] = useState<TranslateLanguage>("en");
   const [translateSource, setTranslateSource] = useState<TranslateSource>("transcript");
   const [template, setTemplate] = useState<MinutesTemplate>("general");
-  const [homeserver, setHomeserver] = useState<{ enabled: boolean; lastSeenAt: number | null }>({
+  const [homeserver, setHomeserver] = useState<HomeserverConfig>({
     enabled: false,
     lastSeenAt: null,
+    whisperLastSeenAt: null,
   });
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [clock, setClock] = useState(() => Date.now());
@@ -170,7 +172,8 @@ export default function Home() {
     const stored = readStored(PASSCODE_KEY);
     // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage 只能在瀏覽器端讀
     if (stored) setPasscode(stored);
-    if (readStored(ENGINE_KEY) === "nova3") setEngine("nova3");
+    const storedEngine = readStored(ENGINE_KEY);
+    if (storedEngine === "nova3" || storedEngine === "home") setEngine(storedEngine);
     const storedTemplate = readStored(TEMPLATE_KEY);
     if (MINUTES_TEMPLATES.some((t) => t.id === storedTemplate)) setTemplate(storedTemplate as MinutesTemplate);
     const storedPipeline = readStored(PIPELINE_KEY);
@@ -238,7 +241,7 @@ export default function Home() {
   }, [jobs]);
 
   const busy =
-    stage === "preparing" || stage === "transcribing" || stage === "recording";
+    stage === "preparing" || stage === "uploading" || stage === "transcribing" || stage === "recording";
 
   function setMeetingId(id: string | null) {
     idRef.current = id;
@@ -424,6 +427,10 @@ export default function Home() {
       await diarize(src, src.name, { title: srcTitle, date: srcDate });
       return;
     }
+    if (engine === "home" && homeserver.enabled) {
+      await homeTranscribe(src, srcTitle, srcDate);
+      return;
+    }
     setError("");
     setMinutes("");
     setTranscript("");
@@ -469,6 +476,64 @@ export default function Home() {
         minutes: "",
       });
       await autoPipeline();
+    }
+  }
+
+  /**
+   * 交給 homeserver 的本機 Whisper：錄音檔切 1 MB 上傳 → 排工作 → homeserver 辨識完自動出現。
+   * 有勾「轉完逐字稿後自動執行」的話，一鍵全自動會接在後面（由伺服器串接，網頁關掉也會做）。
+   */
+  async function homeTranscribe(src: File, srcTitle: string, srcDate: string) {
+    setError("");
+    setMinutes("");
+    setTranscript("");
+    const abort = new AbortController();
+    abortRef.current = abort;
+    try {
+      setStage("preparing");
+      const id = await saveNow({
+        title: srcTitle,
+        meeting_date: srcDate,
+        file_name: src.name,
+        language,
+        notes,
+        transcript: "",
+        minutes: "",
+      });
+      if (!id) throw new Error("存檔失敗，沒辦法上傳");
+      // 錄音筆的原始 Opus 先包成 Ogg（homeserver 的 ffmpeg 才讀得懂）；其他格式照原檔上傳。
+      const audio = await audioForDiarize(src, src.name);
+      const fileName = audio.type === "audio/ogg" && !/\.ogg$/i.test(src.name) ? `${src.name.replace(/\.[^.]+$/, "")}.ogg` : src.name;
+      const PART = 1024 * 1024;
+      const parts = Math.ceil(audio.size / PART);
+      if (audio.size > 150 * PART) throw new Error("檔案超過 150 MB，請改用 Whisper（Workers AI）");
+      const uploadId = crypto.randomUUID();
+      setStage("uploading");
+      setProgress({ done: 0, total: parts, seconds: 0 });
+      for (let i = 0; i < parts; i++) {
+        if (abort.signal.aborted) throw new DOMException("aborted", "AbortError");
+        await meetingsApi.uploadAudioPart(passcode, id, uploadId, i, audio.slice(i * PART, (i + 1) * PART));
+        setProgress((p) => ({ ...p, done: i + 1 }));
+      }
+      const auto = pipeline.auto && pipelineHasSteps(pipeline);
+      const job = await meetingsApi.startHomeTranscribe(passcode, id, {
+        uploadId,
+        parts,
+        size: audio.size,
+        fileName,
+        mime: audio.type,
+        language,
+        pipeline: auto
+          ? { proofread: pipeline.proofread, minutes: pipeline.minutes, template, translateLang: pipeline.translateLang, mindmap: pipeline.mindmap }
+          : null,
+      });
+      setJobs((list) => [job, ...list.filter((j) => j.id !== job.id)]);
+      setStage("idle");
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") setError((err as Error).message);
+      setStage("idle");
+    } finally {
+      abortRef.current = null;
     }
   }
 
@@ -805,14 +870,18 @@ export default function Home() {
     try {
       const m = await meetingsApi.get(passcode, id);
       if (idRef.current !== id) return;
-      if (finished.some((j) => j.kind === "proofread")) setTranscript(m.transcript);
+      if (finished.some((j) => j.kind === "proofread" || j.kind === "transcribe")) setTranscript(m.transcript);
+      if (finished.some((j) => j.kind === "transcribe")) {
+        setDuration(m.duration_seconds);
+        if (!m.minutes) setStage("transcribed");
+      }
       if (finished.some((j) => j.kind === "minutes")) {
         setMinutes(m.minutes);
         setTitle(m.title);
         setStage("done");
       }
       setOutputs(m.outputs ?? []);
-      const last = finished.filter((j) => j.kind !== "proofread").pop();
+      const last = finished.filter((j) => j.kind !== "proofread" && j.kind !== "transcribe").pop();
       if (last) setActiveTab(last.kind === "minutes" ? "minutes" : `${last.kind}:${last.variant}`);
       setHistoryKey((k) => k + 1);
     } catch {
@@ -1058,6 +1127,7 @@ export default function Home() {
                       [
                         ["whisper", "Whisper（快、省額度）"],
                         ["nova3", "Nova-3（標註說話者，測試中）"],
+                        ...(homeserver.enabled ? ([["home", "🏠 homeserver 本機（不用額度，較慢）"]] as const) : []),
                       ] as const
                     ).map(([value, label]) => (
                       <label key={value} className="flex items-center gap-1.5">
@@ -1177,6 +1247,19 @@ export default function Home() {
               />
             )}
             {stage === "preparing" && <p className="text-sm text-muted">正在讀取與轉換音檔…</p>}
+            {stage === "uploading" && (
+              <div className="text-sm text-muted">
+                <p>
+                  上傳錄音檔給 homeserver：{progress.done} / {progress.total} MB
+                </p>
+                <div className="mt-2 h-2 overflow-hidden rounded bg-background">
+                  <div
+                    className="h-full bg-accent transition-all"
+                    style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {stage === "transcribing" && progress.total === 0 && (
               <p className="text-sm text-muted">整場錄音辨識中（含說話者標註），長的會議可能要一兩分鐘…</p>
             )}
@@ -1247,9 +1330,12 @@ export default function Home() {
                 </button>
               </div>
             )}
-            {homeserver.enabled && transcript.trim() && (
+            {homeserver.enabled && (transcript.trim() || jobs.length > 0) && (
               <div className="space-y-1">
                 <HomeserverStatus lastSeenAt={homeserver.lastSeenAt} now={clock} />
+                {jobs.some((j) => j.kind === "transcribe" && j.status !== "done") && (
+                  <HomeserverStatus lastSeenAt={homeserver.whisperLastSeenAt} now={clock} label="本機 Whisper" />
+                )}
                 <JobList jobs={jobs} now={clock} onCancel={cancelJob} />
                 <p className="text-xs text-muted">
                   homeserver 沒開的時候，也可以改用 claude.ai 手動：

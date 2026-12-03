@@ -8,6 +8,8 @@ import { outputLabel } from "@/lib/outputs";
 export function jobLabel(job: Pick<JobRow, "kind" | "variant">): string {
   if (job.kind === "minutes") return "會議紀錄";
   if (job.kind === "proofread") return "校正逐字稿";
+  if (job.kind === "transcribe") return "語音辨識（本機 Whisper）";
+  if (job.kind === "ask") return "回答問題";
   return outputLabel(job);
 }
 
@@ -17,16 +19,24 @@ function span(ms: number): string {
   if (s < 3600) return `${Math.round(s / 60)} 分鐘`;
   return `${Math.round(s / 3600)} 小時`;
 }
-export function HomeserverStatus({ lastSeenAt, now }: { lastSeenAt: number | null; now: number }) {
+export function HomeserverStatus({
+  lastSeenAt,
+  now,
+  label = "homeserver",
+}: {
+  lastSeenAt: number | null;
+  now: number;
+  label?: string;
+}) {
   const online = lastSeenAt !== null && now - lastSeenAt < 3 * 60_000;
   return (
     <span className="inline-flex items-center gap-1.5 text-xs text-muted">
       <span className={`inline-block h-2 w-2 rounded-full ${online ? "bg-accent" : "bg-danger"}`} />
       {online
-        ? "homeserver 在線"
+        ? `${label} 在線`
         : lastSeenAt
-          ? `homeserver 離線（最後上線 ${span(now - lastSeenAt)}前），工作會先排隊`
-          : "homeserver 還沒連上過，工作會先排隊"}
+          ? `${label} 離線（最後上線 ${span(now - lastSeenAt)}前），工作會先排隊`
+          : `${label} 還沒連上過，工作會先排隊（安裝方式見 homeserver/README.md）`}
     </span>
   );
 }
@@ -57,7 +67,11 @@ export default function JobList({ jobs, now, onCancel }: Props) {
                 Claude 訂閱額度暫時用完，約 {span(j.not_before - now)}後自動重試
               </span>
             )}
-            {j.status === "claimed" && <span className="text-muted">homeserver 處理中…</span>}
+            {j.status === "claimed" && (
+              <span className="text-muted">
+                homeserver 處理中…{j.kind === "transcribe" && j.progress > 0 ? ` ${Math.round(j.progress * 100)}%` : ""}
+              </span>
+            )}
             {j.status === "done" && <span className="text-accent">✓ 完成</span>}
             {j.status === "error" && <span className="text-danger">失敗：{j.error}</span>}
             {j.status === "pending" && (

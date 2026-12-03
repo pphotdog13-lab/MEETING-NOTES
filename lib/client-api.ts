@@ -8,6 +8,12 @@ import type { ShareInfo } from "./shares";
 
 export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary, QuestionRow, ShareInfo };
 
+export interface HomeserverConfig {
+  enabled: boolean;
+  lastSeenAt: number | null;
+  whisperLastSeenAt: number | null;
+}
+
 export async function apiError(res: Response): Promise<string> {
   const data = (await res.json().catch(() => null)) as { error?: string } | null;
   return data?.error ?? `HTTP ${res.status}`;
@@ -64,7 +70,7 @@ export const meetingsApi = {
       method: "DELETE",
     }),
   config: (passcode: string) =>
-    call<{ homeserver: { enabled: boolean; lastSeenAt: number | null } }>(passcode, "/api/config"),
+    call<{ homeserver: HomeserverConfig }>(passcode, "/api/config"),
   getShare: (passcode: string, id: string) =>
     call<{ share: ShareInfo | null }>(passcode, `/api/meetings/${id}/share`).then((r) => r.share),
   share: (passcode: string, id: string, includeTranscript: boolean) =>
@@ -78,6 +84,32 @@ export const meetingsApi = {
     call<{ job: JobRow }>(passcode, `/api/meetings/${id}/pipeline`, {
       method: "POST",
       body: JSON.stringify({ options }),
+    }).then((r) => r.job),
+  /** 錄音檔切塊上傳（給 homeserver 的本機 Whisper）。 */
+  uploadAudioPart: async (passcode: string, id: string, uploadId: string, part: number, data: Blob) => {
+    const res = await fetch(`/api/meetings/${id}/audio?upload=${uploadId}&part=${part}`, {
+      method: "PUT",
+      headers: { "x-passcode": passcode, "content-type": "application/octet-stream" },
+      body: data,
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+  },
+  startHomeTranscribe: (
+    passcode: string,
+    id: string,
+    body: {
+      uploadId: string;
+      parts: number;
+      size: number;
+      fileName: string;
+      mime: string;
+      language: string;
+      pipeline: PipelineOptions | null;
+    },
+  ) =>
+    call<{ job: JobRow }>(passcode, `/api/meetings/${id}/transcribe-job`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }).then((r) => r.job),
   listQuestions: (passcode: string) =>
     call<{ questions: QuestionRow[] }>(passcode, "/api/ask").then((r) => r.questions),

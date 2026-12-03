@@ -9,6 +9,16 @@ export interface Segment {
 }
 
 const MAX_SEGMENT_SECONDS = 15;
+
+/** 逐字稿的時間標記：mm:ss，超過一小時是 h:mm:ss。 */
+export function formatTimestamp(seconds: number): string {
+  const s = Math.floor(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+}
 // 句尾：中文全形標點、英文 .!? 後面接空白或結尾
 const SENTENCE = /[^。！？!?；;]+?(?:[。！？!?；;]+|\.(?=\s|$)|$)/g;
 

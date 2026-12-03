@@ -1,6 +1,7 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { checkPasscode } from "@/lib/auth";
 import { refineSegments } from "@/lib/segments";
+import { whisperPrompt } from "@/lib/whisper-prompt";
 
 // 單段錄音（16 kHz 單聲道 WAV）→ Cloudflare Workers AI Whisper → 逐字稿。
 // 瀏覽器負責切段，這裡一次只處理一段，避免超過請求大小與執行時間上限。
@@ -8,9 +9,6 @@ import { refineSegments } from "@/lib/segments";
 const MODEL = "@cf/openai/whisper-large-v3-turbo";
 const MAX_CHUNK_BYTES = 12 * 1024 * 1024;
 
-// Whisper 預設常輸出簡體字；用繁體中文、中英夾雜的提示把它導向正確的寫法。
-const BASE_PROMPT =
-  "以下是一段會議錄音的逐字稿，使用繁體中文，中英夾雜，英文專有名詞保留英文。例如：我們這週要 review 一下 Q3 的 budget，deadline 是下週五。";
 
 export async function POST(request: Request) {
   const denied = checkPasscode(request);
@@ -25,9 +23,9 @@ export async function POST(request: Request) {
     return Response.json({ error: "單段音訊太大" }, { status: 413 });
   }
   const language = String(form.get("language") ?? "zh");
-  const context = String(form.get("context") ?? "").slice(-150);
+  const context = String(form.get("context") ?? "");
   // 使用者在「補充說明」寫的人名、地名、專有名詞：放進提示，讓 Whisper 優先往這些詞辨識。
-  const vocab = String(form.get("vocab") ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+  const vocab = String(form.get("vocab") ?? "");
   const offset = Number(form.get("offset") ?? 0) || 0;
 
   const { env } = getCloudflareContext();
@@ -38,7 +36,7 @@ export async function POST(request: Request) {
       task: "transcribe",
       ...(language === "auto" ? {} : { language }),
       vad_filter: true,
-      initial_prompt: [BASE_PROMPT, vocab && `這次會提到：${vocab}。`, context].filter(Boolean).join("\n"),
+      initial_prompt: whisperPrompt(vocab, context),
     });
   } catch (err) {
     console.error("whisper failed", err);

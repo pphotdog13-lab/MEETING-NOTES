@@ -8,9 +8,12 @@
 import { timingSafeEqual } from "./auth";
 import { saveAnswer } from "./ask";
 import { getDb, getMeeting, saveOutput } from "./db";
+import { cleanupAudio, deleteAudio, saveTranscribeResult } from "./home-transcribe";
 import { buildStep, pipelineSteps, type PipelineChain, type PipelineOptions } from "./pipeline";
 
-export type JobKind = "minutes" | "translation" | "mindmap" | "proofread" | "ask";
+export type JobKind = "minutes" | "translation" | "mindmap" | "proofread" | "ask" | "transcribe";
+/** 哪一種 homeserver 程式來領：claude = claude-proxy（Claude 訂閱）；whisper = 本機語音辨識。 */
+export type Worker = "claude" | "whisper";
 /** 網頁可以直接為某場會議建立的工作種類（"ask" 走 lib/ask.ts）。 */
 export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap", "proofread"];
 export type JobStatus = "pending" | "claimed" | "done" | "error";
@@ -27,16 +30,18 @@ export interface JobRow {
   created_at: number;
   claimed_at: number;
   finished_at: number;
+  /** 本機 Whisper 的進度（0～1）；其他工作是 0 */
+  progress: number;
 }
 
 const CLAIM_TIMEOUT_MS = 20 * 60_000; // 領走 20 分鐘沒交回，視為 homeserver 當掉，放回佇列
 const MAX_AGE_MS = 24 * 60 * 60_000; // 排隊超過一天就放棄
 const MAX_ATTEMPTS = 8;
 const RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000, 3_600_000];
-const HEARTBEAT_KEY = "runner_last_seen";
+const HEARTBEAT_KEYS: Record<Worker, string> = { claude: "runner_last_seen", whisper: "whisper_last_seen" };
 
 const PUBLIC_COLUMNS =
-  "id, meeting_id, kind, variant, status, attempts, not_before, error, created_at, claimed_at, finished_at";
+  "id, meeting_id, kind, variant, status, attempts, not_before, error, created_at, claimed_at, finished_at, progress";
 
 export async function createJob(
   meetingId: string,
@@ -83,6 +88,11 @@ export async function listJobs(meetingId: string): Promise<JobRow[]> {
 
 export async function cancelJob(meetingId: string, jobId: string): Promise<boolean> {
   const db = await getDb();
+  const job = await db
+    .prepare("SELECT kind, variant FROM jobs WHERE id = ? AND meeting_id = ? AND status IN ('pending', 'error', 'done')")
+    .bind(jobId, meetingId)
+    .first<{ kind: JobKind; variant: string }>();
+  if (job?.kind === "transcribe") await deleteAudio(job.variant);
   const r = await db
     .prepare("DELETE FROM jobs WHERE id = ? AND meeting_id = ? AND status IN ('pending', 'error', 'done')")
     .bind(jobId, meetingId)
@@ -90,10 +100,15 @@ export async function cancelJob(meetingId: string, jobId: string): Promise<boole
   return (r.meta.changes ?? 0) > 0;
 }
 
-/** homeserver 領工作：先整理逾時的工作，再原子地領走最舊、可執行的一筆。 */
-export async function claimNextJob(runnerId: string): Promise<(JobRow & { prompt: string }) | null> {
+/**
+ * homeserver 領工作：先整理逾時的工作，再原子地領走最舊、可執行的一筆。
+ * claude-proxy 只領 Claude 的工作；whisper worker 只領 transcribe。
+ */
+export async function claimNextJob(runnerId: string, worker: Worker = "claude"): Promise<(JobRow & { prompt: string }) | null> {
   const db = await getDb();
   const now = Date.now();
+  const kindFilter = worker === "whisper" ? "kind = 'transcribe'" : "kind != 'transcribe'";
+  if (worker === "whisper") await cleanupAudio().catch(() => {});
   await db.batch([
     db
       .prepare("UPDATE jobs SET status = 'pending', claimed_by = '' WHERE status = 'claimed' AND claimed_at < ?")
@@ -109,22 +124,44 @@ export async function claimNextJob(runnerId: string): Promise<(JobRow & { prompt
         `INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(meta.value AS INTEGER) < ?2 - 60000`,
       )
-      .bind(HEARTBEAT_KEY, String(now)),
+      .bind(HEARTBEAT_KEYS[worker], String(now)),
   ]);
   return db
     .prepare(
       `UPDATE jobs SET status = 'claimed', claimed_at = ?1, claimed_by = ?2, attempts = attempts + 1
-       WHERE id = (SELECT id FROM jobs WHERE status = 'pending' AND not_before <= ?1 ORDER BY created_at LIMIT 1)
+       WHERE id = (SELECT id FROM jobs WHERE status = 'pending' AND not_before <= ?1 AND ${kindFilter} ORDER BY created_at LIMIT 1)
        RETURNING ${PUBLIC_COLUMNS}, prompt`,
     )
     .bind(now, runnerId)
     .first<JobRow & { prompt: string }>();
 }
 
-export async function runnerLastSeen(): Promise<number | null> {
+export async function runnerLastSeen(worker: Worker = "claude"): Promise<number | null> {
   const db = await getDb();
-  const row = await db.prepare("SELECT value FROM meta WHERE key = ?").bind(HEARTBEAT_KEY).first<{ value: string }>();
+  const row = await db
+    .prepare("SELECT value FROM meta WHERE key = ?")
+    .bind(HEARTBEAT_KEYS[worker])
+    .first<{ value: string }>();
   return row ? Number(row.value) : null;
+}
+
+/** 長時間的工作（本機 Whisper）回報進度；同時更新領取時間，免得被當成當掉而放回佇列。 */
+export async function reportProgress(jobId: string, progress: number): Promise<boolean> {
+  const db = await getDb();
+  const now = Date.now();
+  const r = await db
+    .prepare("UPDATE jobs SET progress = ?, claimed_at = ? WHERE id = ? AND status = 'claimed'")
+    .bind(Math.min(1, Math.max(0, progress)), now, jobId)
+    .run();
+  if ((r.meta.changes ?? 0) === 0) return false;
+  await db
+    .prepare(
+      `INSERT INTO meta (key, value) VALUES (?1, ?2)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(meta.value AS INTEGER) < ?2 - 60000`,
+    )
+    .bind(HEARTBEAT_KEYS.whisper, String(now))
+    .run();
+  return true;
 }
 
 /** 一鍵全自動：從第一個有內容可做的步驟開始排。 */
@@ -156,11 +193,18 @@ export async function completeJob(jobId: string, output: string): Promise<JobRow
   if (!job) return null;
   const text = stripFence(output);
   if (job.kind === "ask") await saveAnswer(job.variant, text);
+  else if (job.kind === "transcribe") {
+    try {
+      await saveTranscribeResult(db, job.meeting_id, job.variant, output);
+    } catch (err) {
+      return failJob(jobId, err instanceof Error ? err.message : String(err), false);
+    }
+  }
   else if (job.kind === "minutes") await saveMinutesResult(db, job.meeting_id, text);
   else if (job.kind === "proofread") await saveProofreadResult(db, job.meeting_id, text);
   else await saveOutput(job.meeting_id, job.kind, job.variant, text);
   await db
-    .prepare("UPDATE jobs SET status = 'done', error = '', finished_at = ? WHERE id = ?")
+    .prepare("UPDATE jobs SET status = 'done', error = '', progress = 1, finished_at = ? WHERE id = ?")
     .bind(Date.now(), jobId)
     .run();
   if (job.chain) {
