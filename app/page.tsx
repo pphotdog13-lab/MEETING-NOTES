@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import AskPanel from "@/components/AskPanel";
 import CalendarPanel from "@/components/CalendarPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import DevicePanel from "@/components/DevicePanel";
@@ -869,7 +870,7 @@ export default function Home() {
 
       <div className="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
         <aside className="order-2 lg:order-1">
-          <div className="lg:sticky lg:top-6">
+          <div className="space-y-4 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)] lg:overflow-y-auto">
             <HistoryPanel
               passcode={passcode}
               currentId={currentId}
@@ -877,6 +878,12 @@ export default function Home() {
               onOpen={openMeeting}
               onDeleted={(id) => id === currentId && startNewMeeting()}
               onNew={startNewMeeting}
+            />
+            <AskPanel
+              passcode={passcode}
+              meetingId={currentId}
+              meetingTitle={title}
+              homeserverEnabled={homeserver.enabled}
             />
           </div>
         </aside>

@@ -96,6 +96,16 @@ const SHARES = `CREATE TABLE IF NOT EXISTS shares (
   include_transcript INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 )`;
+// 問會議問題（lib/ask.ts）
+const QUESTIONS = `CREATE TABLE IF NOT EXISTS questions (
+  id TEXT PRIMARY KEY,
+  question TEXT NOT NULL,
+  meeting_id TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT '',
+  job_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+)`;
 
 // 已經建好的資料表要加欄位：ALTER TABLE 重複執行會因「欄位已存在」失敗，忽略即可。
 const MIGRATIONS = [
@@ -109,7 +119,7 @@ export async function getDb(): Promise<D1Database> {
   if (!env.DB) throw new Error("找不到 D1 資料庫（wrangler.jsonc 的 DB binding）");
   if (!schemaReady) {
     schemaReady = env.DB.batch(
-      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES].map((sql) => env.DB.prepare(sql)),
+      [SCHEMA, INDEX, OUTPUTS, JOBS, JOBS_INDEX, META, SHARES, QUESTIONS].map((sql) => env.DB.prepare(sql)),
     ).then(async () => {
       for (const sql of MIGRATIONS) await env.DB.prepare(sql).run().catch(() => {});
     });

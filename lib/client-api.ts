@@ -1,11 +1,12 @@
 // 前端呼叫 /api/* 的小工具：統一帶通行碼、統一處理錯誤訊息。
 
+import type { QuestionRow } from "./ask";
 import type { Meeting, MeetingInput, MeetingOutput, MeetingSummary } from "./db";
 import type { JobKind, JobRow } from "./jobs";
 import type { PipelineOptions } from "./pipeline";
 import type { ShareInfo } from "./shares";
 
-export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary, ShareInfo };
+export type { JobKind, JobRow, Meeting, MeetingInput, MeetingOutput, MeetingSummary, QuestionRow, ShareInfo };
 
 export async function apiError(res: Response): Promise<string> {
   const data = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -78,4 +79,18 @@ export const meetingsApi = {
       method: "POST",
       body: JSON.stringify({ options }),
     }).then((r) => r.job),
+  listQuestions: (passcode: string) =>
+    call<{ questions: QuestionRow[] }>(passcode, "/api/ask").then((r) => r.questions),
+  ask: (passcode: string, question: string, meetingId: string | null) =>
+    call<{ question: QuestionRow }>(passcode, "/api/ask", {
+      method: "POST",
+      body: JSON.stringify({ question, meetingId }),
+    }).then((r) => r.question),
+  askPrompt: (passcode: string, question: string, meetingId: string | null) =>
+    call<{ prompt: string; scope: string }>(passcode, "/api/ask", {
+      method: "POST",
+      body: JSON.stringify({ question, meetingId, copyOnly: true }),
+    }),
+  removeQuestion: (passcode: string, id: string) =>
+    call<{ ok: true }>(passcode, `/api/ask?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
 };

@@ -6,10 +6,12 @@
 // 訂閱額度用完時 homeserver 回報 retry，工作回到佇列、延後再試，所以 homeserver 重開也不會掉工作。
 
 import { timingSafeEqual } from "./auth";
+import { saveAnswer } from "./ask";
 import { getDb, getMeeting, saveOutput } from "./db";
 import { buildStep, pipelineSteps, type PipelineChain, type PipelineOptions } from "./pipeline";
 
-export type JobKind = "minutes" | "translation" | "mindmap" | "proofread";
+export type JobKind = "minutes" | "translation" | "mindmap" | "proofread" | "ask";
+/** 網頁可以直接為某場會議建立的工作種類（"ask" 走 lib/ask.ts）。 */
 export const JOB_KINDS: readonly JobKind[] = ["minutes", "translation", "mindmap", "proofread"];
 export type JobStatus = "pending" | "claimed" | "done" | "error";
 
@@ -44,8 +46,10 @@ export async function createJob(
   chain: PipelineChain | null = null,
 ): Promise<JobRow | null> {
   const db = await getDb();
-  const exists = await db.prepare("SELECT 1 FROM meetings WHERE id = ?").bind(meetingId).first();
-  if (!exists) return null;
+  if (kind !== "ask") {
+    const exists = await db.prepare("SELECT 1 FROM meetings WHERE id = ?").bind(meetingId).first();
+    if (!exists) return null;
+  }
   const now = Date.now();
   // 同一份產出若已在排隊或處理中，就不重複排。
   const dup = await db
@@ -151,7 +155,8 @@ export async function completeJob(jobId: string, output: string): Promise<JobRow
     .first<JobRow & { chain: string }>();
   if (!job) return null;
   const text = stripFence(output);
-  if (job.kind === "minutes") await saveMinutesResult(db, job.meeting_id, text);
+  if (job.kind === "ask") await saveAnswer(job.variant, text);
+  else if (job.kind === "minutes") await saveMinutesResult(db, job.meeting_id, text);
   else if (job.kind === "proofread") await saveProofreadResult(db, job.meeting_id, text);
   else await saveOutput(job.meeting_id, job.kind, job.variant, text);
   await db
