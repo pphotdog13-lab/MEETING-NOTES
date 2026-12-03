@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import AskPanel from "@/components/AskPanel";
 import CalendarPanel from "@/components/CalendarPanel";
+import EmailPanel from "@/components/EmailPanel";
 import ClaudeHandoff, { copyText, type HandoffTask } from "@/components/ClaudeHandoff";
 import DevicePanel from "@/components/DevicePanel";
 import HistoryPanel from "@/components/HistoryPanel";
@@ -151,6 +152,7 @@ export default function Home() {
   const [fullAudio, setFullAudio] = useState<Blob | null>(null);
   const [pipeline, setPipeline] = useState<PipelineSettings>(DEFAULT_PIPELINE_SETTINGS);
   const [liveChunk, setLiveChunk] = useState(DEFAULT_LIVE_CHUNK_SECONDS);
+  const [shareKey, setShareKey] = useState(0);
   const jobsRef = useRef<JobRow[]>([]);
   const loadResultsRef = useRef<((id: string, finished: JobRow[]) => Promise<void>) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -1271,7 +1273,18 @@ export default function Home() {
             )}
             {currentId && passcode && (minutes || outputs.length > 0) && (
               <div className="flex flex-wrap items-center gap-2">
-                <SharePanel key={currentId} passcode={passcode} meetingId={currentId} />
+                <SharePanel key={`${currentId}-${shareKey}`} passcode={passcode} meetingId={currentId} />
+                {minutes.trim() && (
+                  <EmailPanel
+                    key={currentId}
+                    passcode={passcode}
+                    meetingId={currentId}
+                    title={title}
+                    date={date}
+                    minutes={minutes}
+                    onShareCreated={() => setShareKey((k) => k + 1)}
+                  />
+                )}
               </div>
             )}
             {error && <p className="text-sm text-danger">{error}</p>}
