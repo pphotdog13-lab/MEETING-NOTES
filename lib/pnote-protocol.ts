@@ -21,6 +21,9 @@ export const Commands = {
   getVersion: () => [0x00, 0x0a],
   getSn: () => [0x00, 0x0c],
   getStorage: () => [0x00, 0x01],
+  /** 低功耗錄音模式：查詢回 00 1a [狀態]；設定 00 1b [狀態] 回 00 1c [狀態]（SDK 有，意義未確認）。 */
+  getLowPowerMode: () => [0x00, 0x19],
+  setLowPowerMode: (v: number) => [0x00, 0x1b, v],
   /** 1 = App 在前景、2 = App 在背景（官方文件要求連線後要送）。 */
   appShowState: (state: 1 | 2) => [0x00, 0x12, state],
   getDeviceState: () => [0x03, 0x13],
@@ -112,7 +115,8 @@ export type DeviceEvent =
   | { kind: "audio"; data: Uint8Array }
   | { kind: "recordFile"; name: string }
   | { kind: "battery"; percent: number; charging: boolean }
-  | { kind: "deviceState"; recording: boolean }
+  | { kind: "deviceState"; recording: boolean; value: number }
+  | { kind: "lowPower"; value: number }
   | { kind: "recordTime"; seconds: number }
   | { kind: "button"; action: "start" | "stop" | "pause" | "continue" }
   | { kind: "version"; version: string }
@@ -145,7 +149,8 @@ export function interpretFrame(f: ParsedFrame): DeviceEvent {
   }
   if (f.type === DataType.CONTROL && f.cmd === 11) return { kind: "version", version: text(f.data) };
   if (f.type === DataType.CONTROL && f.cmd === 13) return { kind: "sn", sn: text(f.data) };
-  if (f.type === DataType.BUTTON && f.cmd === 20) return { kind: "deviceState", recording: f.data[0] === 1 };
+  if (f.type === DataType.BUTTON && f.cmd === 20) return { kind: "deviceState", recording: f.data[0] === 1, value: f.data[0] ?? -1 };
+  if (f.type === DataType.CONTROL && (f.cmd === 26 || f.cmd === 28)) return { kind: "lowPower", value: f.data[0] ?? -1 };
   if (f.type === DataType.BUTTON && f.cmd === 22) {
     // 錄音時間：2 bytes little-endian（秒）
     return { kind: "recordTime", seconds: (f.data[0] ?? 0) | ((f.data[1] ?? 0) << 8) };

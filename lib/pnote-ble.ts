@@ -83,6 +83,7 @@ export class PNoteDevice {
     await this.send(Commands.appShowState(1));
     await this.send(Commands.getBattery());
     await this.send(Commands.getDeviceState());
+    await this.send(Commands.getLowPowerMode()).catch(() => {});
   }
 
   async disconnect(): Promise<void> {

@@ -6,7 +6,7 @@ import { packetsToOggOpus } from "@/lib/device-opus";
 import { LiveChunker } from "@/lib/live-chunker";
 import { isWebBluetoothAvailable, PNoteDevice } from "@/lib/pnote-ble";
 import { saveBlob } from "@/lib/download";
-import { OpusPacketAssembler, type DeviceEvent, type DeviceFile } from "@/lib/pnote-protocol";
+import { Commands, OpusPacketAssembler, type DeviceEvent, type DeviceFile } from "@/lib/pnote-protocol";
 
 // 「🔵 錄音筆」：用藍牙直接連錄音筆，錄音時即時收音訊，每 chunkSeconds 秒交出一段去辨識（跟手機錄音同一套流程）。
 
@@ -44,6 +44,9 @@ interface Decoder {
   free: () => void;
 }
 
+/** 寫進除錯紀錄，用來確認使用者開的是不是最新版網頁。 */
+const PANEL_VERSION = "2026-12-03b";
+
 const hex = (b: Uint8Array) => Array.from(b.subarray(0, 24), (x) => x.toString(16).padStart(2, "0")).join(" ") + (b.length > 24 ? ` …(${b.length})` : "");
 
 export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, onMark, onStop, onFile, onError }: Props) {
@@ -59,6 +62,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
   const [log, setLog] = useState<string[]>([]);
   const [showLog, setShowLog] = useState(false);
   const [deviceName, setDeviceName] = useState("");
+  const [lowPower, setLowPower] = useState<number | null>(null);
   const [files, setFiles] = useState<DeviceFile[] | null>(null);
   const [listing, setListing] = useState(false);
   const [fileDl, setFileDl] = useState<{ name: string; size: number; received: number } | null>(null);
@@ -153,7 +157,12 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
         break;
       case "deviceState":
         setDeviceBusy(e.recording);
-        break;
+        addLog(`← 錄音狀態 = ${e.value}`);
+        return;
+      case "lowPower":
+        setLowPower(e.value);
+        addLog(`← 低功耗錄音模式 = ${e.value}`);
+        return;
       case "fileList": {
         const f = fx.current;
         if (!f.listing) break;
@@ -222,7 +231,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       await d.connect(showAll);
       setConn("connected");
       setDeviceName(d.name);
-      addLog(`已連線：${d.name}`);
+      addLog(`已連線：${d.name}（網頁版本 ${PANEL_VERSION}）`);
     } catch (err) {
       setConn("idle");
       dev.current = null;
@@ -291,6 +300,20 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
   function clearNudges() {
     for (const t of r.current.nudge) clearTimeout(t);
     r.current.nudge = [];
+  }
+
+  /** 切換低功耗錄音模式（這個模式可能讓錄音筆不即時傳聲音），切完再查一次確認。 */
+  async function toggleLowPower() {
+    const d = dev.current;
+    if (!d || lowPower === null) return;
+    const next = lowPower === 0 ? 1 : 0;
+    addLog(`手動：低功耗錄音模式 ${lowPower} → ${next}`);
+    try {
+      await d.send(Commands.setLowPowerMode(next));
+      await d.send(Commands.getLowPowerMode());
+    } catch (err) {
+      callbacks.current.onError(`送不出去：${(err as Error).message}`);
+    }
   }
 
   /** 使用者手動要求：再送一次開始錄音（不重設已收到的音訊） */
@@ -510,7 +533,7 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
       </div>
 
       {conn === "connected" && deviceBusy && !active && (
-        <p className="text-xs text-muted">錄音筆在連線前就自己開始錄音了，這時它可能不會把聲音即時傳過來。要邊錄邊出逐字稿：先在錄音筆上按停止，再按這裡的「開始錄音」。或讓它繼續錄，錄完用下面的「讀取檔案清單」下載後轉文字。</p>
+        <p className="text-xs text-muted">錄音筆可能已經在錄音。要邊錄邊出逐字稿，建議用網頁的「開始錄音」；如果錄音筆正在錄，先在錄音筆上按停止。錄音筆自己錄的檔案可以用下面的「讀取檔案清單」下載後轉文字。</p>
       )}
       {conn !== "connected" && rec !== "stopped" && (
         <p className="text-xs text-muted">
@@ -616,6 +639,15 @@ export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, 
           </button>
           <span className="text-muted">已收到音訊 {Math.round(elapsed / 0.02)} 包</span>
         </div>
+        {conn === "connected" && lowPower !== null && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="text-muted">低功耗錄音模式：{lowPower}</span>
+            <button onClick={() => void toggleLowPower()} disabled={active} className="rounded border border-border px-2 py-0.5 disabled:opacity-40">
+              改成 {lowPower === 0 ? 1 : 0}
+            </button>
+            <span className="text-muted">（收不到即時聲音時試試看，切完要重新按「開始錄音」）</span>
+          </div>
+        )}
         <pre className="mt-2 max-h-48 overflow-auto rounded bg-background p-2 font-mono text-[11px] leading-snug">{log.join("\n")}</pre>
       </details>
     </div>
