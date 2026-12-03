@@ -5,6 +5,7 @@
 // 下載各塊、辨識、途中回報進度 → 交回各段的時間與文字 → 這裡排成逐字稿存進會議，刪掉音檔。
 // 一般的 claude-proxy 不會領到這種工作（見 lib/jobs.ts 的 claimNextJob）。
 
+import { cleanSegments } from "./hallucination";
 import { getDb } from "./db";
 import { createJob, type JobRow } from "./jobs";
 import { pipelineSteps, type PipelineOptions } from "./pipeline";
@@ -111,12 +112,12 @@ export function transcriptFromResult(output: string): { transcript: string; dura
     return { transcript: output.trim(), duration: 0 }; // 舊版 worker：直接給文字
   }
   const duration = Number(data.duration) || 0;
-  const segments = refineSegments({
+  const segments = cleanSegments(refineSegments({
     segments: (data.segments ?? []).map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: String(s.text ?? "") })),
     text: data.text ?? "",
     duration,
     offset: 0,
-  });
+  }));
   return {
     transcript: segments
       .filter((s) => s.text.trim())

@@ -1,3 +1,4 @@
+import { cleanSegments } from "@/lib/hallucination";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { checkPasscode } from "@/lib/auth";
 import { refineSegments } from "@/lib/segments";
@@ -52,7 +53,8 @@ export async function POST(request: Request) {
 
   // 16 kHz、16-bit、單聲道 WAV：每秒 32000 bytes（扣掉 44 bytes 檔頭）。
   const duration = Math.max(0, (audio.size - 44) / 32000);
-  const segments = refineSegments({
+  // 先清掉 Whisper 的幻覺（重複字、外語亂碼、和上一句相同），免得當成下一段的提示越錯越多
+  const segments = cleanSegments(refineSegments({
     segments: (result.segments ?? []).map((s) => ({
       start: s.start ?? 0,
       end: s.end ?? 0,
@@ -62,9 +64,9 @@ export async function POST(request: Request) {
     vtt: result.vtt,
     duration,
     offset,
-  });
+  }), context);
 
-  return Response.json({ text: applyFixes(result.text?.trim() ?? "", glossary.fixes), segments });
+  return Response.json({ text: segments.map((x) => x.text).join(" "), segments });
 }
 
 function toBase64(bytes: Uint8Array): string {
