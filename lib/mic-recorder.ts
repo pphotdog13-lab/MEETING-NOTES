@@ -1,12 +1,11 @@
 // 用手機／平板／電腦的麥克風直接錄音。
 // 錄音同時做兩件事：
-// 1. 把聲音轉成 16 kHz 單聲道，每滿一段（預設 60 秒）就交給呼叫端去辨識（邊錄邊出逐字稿）。
+// 1. 把聲音轉成 16 kHz 單聲道，每滿一段（預設 20 秒，在安靜處切開）就交給呼叫端去辨識（邊錄邊出逐字稿）。
 // 2. 用瀏覽器內建的 MediaRecorder 另存一份壓縮過的整場錄音（Chrome 是 webm/opus、Safari 是 mp4/aac，
 //    1 小時約 15～30 MB），錄完可以下載，也用來整檔送去做說話者標註。
 
 import { TARGET_SAMPLE_RATE } from "./audio-prep";
-
-export const LIVE_CHUNK_SECONDS = 60;
+import { DEFAULT_LIVE_CHUNK_SECONDS, LiveChunker } from "./live-chunker";
 
 export interface MicRecorderCallbacks {
   /** 每滿一段（或停止時剩下的尾段）呼叫一次。 */
@@ -46,18 +45,17 @@ export class MicRecorder {
   private resamplePos = 0;
   private lastSample = 0;
 
-  private pending: Float32Array[] = [];
-  private pendingLength = 0;
-  private chunkIndex = 0;
-  private emittedSamples = 0;
+  private chunker: LiveChunker;
   private mediaRecorder: MediaRecorder | null = null;
   private mediaChunks: Blob[] = [];
   private recording: Blob | null = null;
 
   constructor(
     private callbacks: MicRecorderCallbacks,
-    private chunkSeconds = LIVE_CHUNK_SECONDS,
-  ) {}
+    chunkSeconds = DEFAULT_LIVE_CHUNK_SECONDS,
+  ) {
+    this.chunker = new LiveChunker(chunkSeconds, callbacks.onChunk);
+  }
 
   static isSupported(): boolean {
     return (
@@ -69,7 +67,7 @@ export class MicRecorder {
 
   /** 已錄的秒數（不含暫停的時間）。 */
   get elapsedSeconds(): number {
-    return (this.emittedSamples + this.pendingLength) / TARGET_SAMPLE_RATE;
+    return this.chunker.totalSeconds;
   }
 
   get isPaused(): boolean {
@@ -157,8 +155,8 @@ export class MicRecorder {
     await this.ctx?.close().catch(() => {});
     await this.wakeLock?.release().catch(() => {});
     this.wakeLock = null;
-    if (this.pendingLength > 0) this.emitChunk();
-    return this.emittedSamples / TARGET_SAMPLE_RATE;
+    this.chunker.flush();
+    return this.chunker.totalSeconds;
   }
 
   /** 整場錄音（壓縮過的 webm 或 mp4）。瀏覽器不支援 MediaRecorder 時是 null。 */
@@ -174,10 +172,7 @@ export class MicRecorder {
     this.callbacks.onLevel?.(this.paused ? 0 : Math.min(1, peak));
     if (this.paused) return;
 
-    const resampled = this.ratio === 1 ? block : this.resample(block);
-    this.pending.push(resampled);
-    this.pendingLength += resampled.length;
-    if (this.pendingLength >= this.chunkSeconds * TARGET_SAMPLE_RATE) this.emitChunk();
+    this.chunker.push(this.ratio === 1 ? block : this.resample(block));
   }
 
   /** 線性內插降取樣（語音辨識用夠了）。 */
@@ -195,21 +190,6 @@ export class MicRecorder {
     this.resamplePos = pos - input.length;
     this.lastSample = input[input.length - 1];
     return Float32Array.from(out);
-  }
-
-  private emitChunk() {
-    const pcm = new Float32Array(this.pendingLength);
-    let off = 0;
-    for (const p of this.pending) {
-      pcm.set(p, off);
-      off += p.length;
-    }
-    this.pending = [];
-    this.pendingLength = 0;
-
-    const start = this.emittedSamples / TARGET_SAMPLE_RATE;
-    this.emittedSamples += pcm.length;
-    this.callbacks.onChunk(pcm, start, this.chunkIndex++);
   }
 
   private finishMediaRecorder(): Promise<Blob | null> {

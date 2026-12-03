@@ -8,7 +8,9 @@ type RecState = "idle" | "starting" | "recording" | "paused" | "stopped";
 
 interface Props {
   disabled: boolean;
-  /** 每 60 秒（與停止時）交出一段 16 kHz 音訊。 */
+  /** 邊錄邊辨識每段的秒數 */
+  chunkSeconds: number;
+  /** 每 chunkSeconds 秒左右（在安靜處切開，與停止時）交出一段 16 kHz 音訊。 */
   onChunk: (pcm: Float32Array, startSeconds: number, index: number) => void;
   onStart: () => void;
   /** 錄音中按「⭐ 標記這一刻」：傳回目前錄到第幾秒。 */
@@ -18,7 +20,7 @@ interface Props {
   onError: (message: string) => void;
 }
 
-export default function RecorderPanel({ disabled, onChunk, onStart, onMark, onStop, onError }: Props) {
+export default function RecorderPanel({ disabled, chunkSeconds, onChunk, onStart, onMark, onStop, onError }: Props) {
   const [state, setState] = useState<RecState>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
@@ -68,7 +70,7 @@ export default function RecorderPanel({ disabled, onChunk, onStart, onMark, onSt
         callbacks.current.onError(`${reason}，已自動停止錄音。`);
         void stop();
       },
-    });
+    }, chunkSeconds);
     recRef.current = rec;
     try {
       await rec.start();

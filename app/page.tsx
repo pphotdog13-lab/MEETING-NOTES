@@ -31,6 +31,7 @@ import {
   type MeetingOutput,
 } from "@/lib/client-api";
 import { applyMarks } from "@/lib/highlights";
+import { LIVE_CHUNK_KEY, LIVE_CHUNK_OPTIONS, DEFAULT_LIVE_CHUNK_SECONDS, parseLiveChunkSeconds } from "@/lib/live-chunker";
 import { buildMindmapPrompt } from "@/lib/mindmap-prompt";
 import { buildMinutesPrompt, MINUTES_TEMPLATES, type MinutesTemplate } from "@/lib/minutes-prompt";
 import { outputLabel } from "@/lib/outputs";
@@ -147,6 +148,7 @@ export default function Home() {
   // 整場錄音（上傳的檔案或剛錄好的錄音），用來整檔送去標註說話者。
   const [fullAudio, setFullAudio] = useState<Blob | null>(null);
   const [pipeline, setPipeline] = useState<PipelineSettings>(DEFAULT_PIPELINE_SETTINGS);
+  const [liveChunk, setLiveChunk] = useState(DEFAULT_LIVE_CHUNK_SECONDS);
   const jobsRef = useRef<JobRow[]>([]);
   const loadResultsRef = useRef<((id: string, finished: JobRow[]) => Promise<void>) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -169,6 +171,8 @@ export default function Home() {
     if (MINUTES_TEMPLATES.some((t) => t.id === storedTemplate)) setTemplate(storedTemplate as MinutesTemplate);
     const storedPipeline = readStored(PIPELINE_KEY);
     if (storedPipeline) setPipeline(parsePipelineSettings(storedPipeline));
+    const storedChunk = readStored(LIVE_CHUNK_KEY);
+    if (storedChunk) setLiveChunk(parseLiveChunkSeconds(storedChunk));
   }, []);
 
   // 給「幾分鐘前／後」之類的顯示用的時間，每 15 秒更新。
@@ -941,10 +945,33 @@ export default function Home() {
                     </button>
                   ))}
                 </div>
+                {mode !== "upload" && (
+                  <label className="flex items-center gap-2 text-xs text-muted">
+                    字幕更新間隔
+                    <select
+                      value={liveChunk}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setLiveChunk(Number(e.target.value));
+                        writeStored(LIVE_CHUNK_KEY, e.target.value);
+                      }}
+                      aria-label="字幕更新間隔"
+                      className="rounded-md border border-border bg-background px-1 py-0.5"
+                    >
+                      {LIVE_CHUNK_OPTIONS.map((n) => (
+                        <option key={n} value={n}>
+                          約 {n} 秒
+                        </option>
+                      ))}
+                    </select>
+                    <span>（越短越即時；越長斷句越完整）</span>
+                  </label>
+                )}
                 {mode === "device" ? (
                   <DevicePanel
                     key={`device-${recorderKey}`}
                     disabled={!passcode || (busy && stage !== "recording")}
+                    chunkSeconds={liveChunk}
                     onStart={onRecordStart}
                     onChunk={onRecordChunk}
                     onMark={onRecordMark}
@@ -955,6 +982,7 @@ export default function Home() {
                   <RecorderPanel
                     key={recorderKey}
                     disabled={!passcode || (busy && stage !== "recording")}
+                    chunkSeconds={liveChunk}
                     onStart={onRecordStart}
                     onChunk={onRecordChunk}
                     onMark={onRecordMark}

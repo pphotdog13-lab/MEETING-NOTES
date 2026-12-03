@@ -3,17 +3,19 @@
 import { useEffect, useRef, useState } from "react";
 import { formatTimestamp, TARGET_SAMPLE_RATE } from "@/lib/audio-prep";
 import { packetsToOggOpus } from "@/lib/device-opus";
-import { LIVE_CHUNK_SECONDS } from "@/lib/mic-recorder";
+import { LiveChunker } from "@/lib/live-chunker";
 import { isWebBluetoothAvailable, PNoteDevice } from "@/lib/pnote-ble";
 import { OpusPacketAssembler, type DeviceEvent } from "@/lib/pnote-protocol";
 
-// 「🔵 錄音筆」：用藍牙直接連錄音筆，錄音時即時收音訊，每 60 秒交出一段去辨識（跟手機錄音同一套流程）。
+// 「🔵 錄音筆」：用藍牙直接連錄音筆，錄音時即時收音訊，每 chunkSeconds 秒交出一段去辨識（跟手機錄音同一套流程）。
 
 type Conn = "idle" | "connecting" | "connected";
 type Rec = "idle" | "recording" | "paused" | "stopped";
 
 interface Props {
   disabled: boolean;
+  /** 邊錄邊辨識每段的秒數 */
+  chunkSeconds: number;
   onStart: () => void;
   onChunk: (pcm: Float32Array, startSeconds: number, index: number) => void;
   onMark: (seconds: number) => void;
@@ -28,7 +30,7 @@ interface Decoder {
 
 const hex = (b: Uint8Array) => Array.from(b.subarray(0, 24), (x) => x.toString(16).padStart(2, "0")).join(" ") + (b.length > 24 ? ` …(${b.length})` : "");
 
-export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop, onError }: Props) {
+export default function DevicePanel({ disabled, chunkSeconds, onStart, onChunk, onMark, onStop, onError }: Props) {
   const [supported, setSupported] = useState(true);
   const [conn, setConn] = useState<Conn>("idle");
   const [rec, setRec] = useState<Rec>("idle");
@@ -48,9 +50,7 @@ export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop
     decoder: null as Decoder | null,
     assembler: new OpusPacketAssembler(),
     all: [] as Uint8Array[],
-    pending: [] as Uint8Array[],
-    chunkIndex: 0,
-    emittedSeconds: 0,
+    chunker: null as LiveChunker | null,
   });
   const callbacks = useRef({ onStart, onChunk, onMark, onStop, onError });
   useEffect(() => {
@@ -88,15 +88,12 @@ export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop
     setLog((l) => [...l.slice(-59), `${new Date().toLocaleTimeString()} ${line}`]);
   }
 
-  function flushChunk() {
+  /** 收到的封包馬上解碼，交給切段器；滿一段（在安靜處切開）就送去辨識。 */
+  function decodePackets(packets: Uint8Array[]) {
     const s = r.current;
-    if (!s.decoder || s.pending.length === 0) return;
-    const { channelData, samplesDecoded } = s.decoder.decodeFrames(s.pending);
-    s.pending = [];
-    const pcm = channelData[0].slice(0, samplesDecoded);
-    if (pcm.length === 0) return;
-    callbacks.current.onChunk(pcm, s.emittedSeconds, s.chunkIndex++);
-    s.emittedSeconds += pcm.length / TARGET_SAMPLE_RATE;
+    if (!s.decoder || !s.chunker || packets.length === 0) return;
+    const { channelData, samplesDecoded } = s.decoder.decodeFrames(packets);
+    s.chunker.push(channelData[0].slice(0, samplesDecoded));
   }
 
   function handleEvent(e: DeviceEvent) {
@@ -106,9 +103,8 @@ export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop
         if (!s.recording || s.paused) return;
         const packets = s.assembler.push(e.data);
         s.all.push(...packets);
-        s.pending.push(...packets);
         if (packets.length) setNoAudio(false);
-        if (s.pending.length * 0.02 >= LIVE_CHUNK_SECONDS) flushChunk();
+        decodePackets(packets);
         return;
       }
       case "battery":
@@ -177,9 +173,7 @@ export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop
         decoder,
         assembler: new OpusPacketAssembler(),
         all: [],
-        pending: [],
-        chunkIndex: 0,
-        emittedSeconds: 0,
+        chunker: new LiveChunker(chunkSeconds, (pcm, start, index) => callbacks.current.onChunk(pcm, start, index)),
       };
       setDownload(null);
       setElapsed(0);
@@ -225,7 +219,7 @@ export default function DevicePanel({ disabled, onStart, onChunk, onMark, onStop
     const s = r.current;
     if (!s.recording) return;
     s.recording = false;
-    flushChunk();
+    s.chunker?.flush();
     s.decoder?.free();
     s.decoder = null;
     const duration = s.all.length * 0.02;
