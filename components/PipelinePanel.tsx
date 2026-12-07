@@ -7,6 +7,8 @@ import { TRANSLATE_LANGUAGES, type TranslateLanguage } from "@/lib/translate-pro
 
 export interface PipelineSettings {
   proofread: boolean;
+  /** 校正時順便推測說話者 */
+  speakers: boolean;
   minutes: boolean;
   translateLang: TranslateLanguage | "";
   mindmap: boolean;
@@ -16,6 +18,7 @@ export interface PipelineSettings {
 
 export const DEFAULT_PIPELINE_SETTINGS: PipelineSettings = {
   proofread: true,
+  speakers: true,
   minutes: true,
   translateLang: "",
   mindmap: true,
@@ -29,6 +32,7 @@ export function parsePipelineSettings(raw: string): PipelineSettings {
     const o = JSON.parse(raw) as Partial<PipelineSettings>;
     return {
       proofread: o.proofread !== false,
+      speakers: o.speakers !== false,
       minutes: o.minutes !== false,
       translateLang: TRANSLATE_LANGUAGES.some((l) => l.code === o.translateLang)
         ? (o.translateLang as TranslateLanguage)
@@ -57,9 +61,9 @@ export default function PipelinePanel({
   canRun: boolean;
 }) {
   const set = (patch: Partial<PipelineSettings>) => onChange({ ...settings, ...patch });
-  const box = (key: "proofread" | "minutes" | "mindmap", label: string) => (
-    <label className="flex items-center gap-1">
-      <input type="checkbox" checked={settings[key]} onChange={(e) => set({ [key]: e.target.checked })} />
+  const box = (key: "proofread" | "speakers" | "minutes" | "mindmap", label: string, disabled = false) => (
+    <label className={`flex items-center gap-1 ${disabled ? "opacity-40" : ""}`}>
+      <input type="checkbox" checked={settings[key]} disabled={disabled} onChange={(e) => set({ [key]: e.target.checked })} />
       {label}
     </label>
   );
@@ -75,6 +79,7 @@ export default function PipelinePanel({
           ⚡ 一鍵全部產生
         </button>
         {box("proofread", "校正錯字")}
+        {box("speakers", "推測說話者", !settings.proofread)}
         {box("minutes", "會議紀錄")}
         <label className="flex items-center gap-1">
           翻譯

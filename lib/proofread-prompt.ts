@@ -2,7 +2,13 @@
 // 語音辨識常把同音字聽錯（例如「簡體字」→「軍替字」），請 Claude 依上下文修正，但不改內容。
 
 /** glossary：常用詞庫給 Claude 的說明（lib/glossary.ts 的 glossaryForClaude）。 */
-export function buildProofreadPrompt(input: { transcript: string; notes?: string; glossary?: string }): string {
+/** speakers：順便依內容推測每一句是誰說的（免費方案沒辦法用 Nova-3 分辨說話者時的替代做法）。 */
+export function buildProofreadPrompt(input: {
+  transcript: string;
+  notes?: string;
+  glossary?: string;
+  speakers?: boolean;
+}): string {
   return `下面是一段由語音辨識產生的會議逐字稿，裡面有不少聽錯的同音字、錯字和標點問題。請幫我校正。
 
 規則：
@@ -16,8 +22,19 @@ ${input.notes?.trim() ? `- 參考背景（與會者、主題、專有名詞）�
     input.glossary?.trim()
       ? `- 我的常用詞庫（發音相近時優先用這些寫法）：\n${input.glossary.trim().replace(/^/gm, "  ")}\n`
       : ""
-  }
+  }${input.speakers ? SPEAKER_RULES : ""}
 <transcript>
 ${input.transcript.trim()}
 </transcript>`;
 }
+
+/** 推測說話者的額外規則（加在校正規則後面）。 */
+const SPEAKER_RULES = `
+推測說話者（這份逐字稿是單一麥克風錄的，沒有分辨說話者）：
+- 依對話內容判斷每一行是誰說的，在時間戳（和 ⭐）後面加上說話者標籤，格式是「名字：」（全形冒號），例如「[00:12] Amy：好，我們開始。」
+- 線索包括：自我介紹、被點名（「Ben 你那邊呢？」的下一句通常是 Ben）、職務與負責的事、主持會議的語氣、一問一答的輪替。
+- 參考背景裡有與會者名單時，用名單上的名字；看不出名字但分得出不同人時，用「發言者 A」「發言者 B」…，同一個人整份都用同一個標籤。
+- 真的判斷不出來的行，用「（不確定）：」，不要硬猜。
+- 已經有說話者標籤（例如「說話者 1：」）的逐字稿：保留原本的分法；如果從內容看得出某個編號是誰，就把那個編號全部換成名字。
+- 一行裡明顯換了人說話時，仍然不要拆行，標上主要說話的人即可。
+`;

@@ -18,6 +18,8 @@ export type PipelineStep = "proofread" | "minutes" | "translation" | "mindmap";
 
 export interface PipelineOptions {
   proofread: boolean;
+  /** 校正時順便推測說話者 */
+  speakers: boolean;
   minutes: boolean;
   template: MinutesTemplate;
   /** 空字串代表不翻譯。 */
@@ -32,6 +34,7 @@ export interface PipelineChain {
 
 export const DEFAULT_PIPELINE: PipelineOptions = {
   proofread: true,
+  speakers: true,
   minutes: true,
   template: "general",
   translateLang: "",
@@ -45,6 +48,7 @@ export function sanitizePipeline(raw: unknown): PipelineOptions {
   const lang = TRANSLATE_LANGUAGES.some((l) => l.code === o.translateLang) ? (o.translateLang as TranslateLanguage) : "";
   return {
     proofread: o.proofread !== false,
+    speakers: o.speakers !== false,
     minutes: o.minutes !== false,
     template,
     translateLang: lang,
@@ -71,7 +75,7 @@ export function buildStep(
   if (!m.transcript.trim()) return null;
   switch (step) {
     case "proofread":
-      return { kind: step, variant: "", prompt: buildProofreadPrompt({ transcript: m.transcript, notes: m.notes, glossary }) };
+      return { kind: step, variant: "", prompt: buildProofreadPrompt({ transcript: m.transcript, notes: m.notes, glossary, speakers: o.speakers }) };
     case "minutes":
       return {
         kind: step,

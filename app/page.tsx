@@ -550,7 +550,7 @@ export default function Home() {
         mime: audio.type,
         language,
         pipeline: auto
-          ? { proofread: pipeline.proofread, minutes: pipeline.minutes, template, translateLang: pipeline.translateLang, mindmap: pipeline.mindmap }
+          ? { proofread: pipeline.proofread, speakers: pipeline.speakers, minutes: pipeline.minutes, template, translateLang: pipeline.translateLang, mindmap: pipeline.mindmap }
           : null,
       });
       setJobs((list) => [job, ...list.filter((j) => j.id !== job.id)]);
@@ -766,7 +766,7 @@ export default function Home() {
   }
 
   async function startProofreadHandoff() {
-    const prompt = buildProofreadPrompt({ transcript, notes, glossary });
+    const prompt = buildProofreadPrompt({ transcript, notes, glossary, speakers: pipeline.speakers });
     const copied = await copyText(prompt);
     setHandoff({
       key: "proofread:",
@@ -850,7 +850,7 @@ export default function Home() {
   }
 
   function startProofreadJob() {
-    void startJob("proofread", "", buildProofreadPrompt({ transcript, notes, glossary }));
+    void startJob("proofread", "", buildProofreadPrompt({ transcript, notes, glossary, speakers: pipeline.speakers }));
   }
 
   function startMindmapJob() {
@@ -872,6 +872,7 @@ export default function Home() {
     try {
       const job = await meetingsApi.startPipeline(passcode, id, {
         proofread: pipeline.proofread,
+        speakers: pipeline.speakers,
         minutes: pipeline.minutes,
         template,
         translateLang: pipeline.translateLang,
