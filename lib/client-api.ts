@@ -15,8 +15,24 @@ export interface HomeserverConfig {
 }
 
 export async function apiError(res: Response): Promise<string> {
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
-  return data?.error ?? `HTTP ${res.status}`;
+  const body = await res.text().catch(() => "");
+  try {
+    const data = JSON.parse(body) as { error?: string };
+    if (data?.error) return data.error;
+  } catch {
+    /* 不是 JSON：通常是 Cloudflare 平台本身的錯誤頁 */
+  }
+  // Cloudflare 錯誤頁裡有「Error 1102」之類的代碼，留下來方便查原因
+  const code = body.match(/Error (1\d{3})/)?.[1];
+  if (res.status === 503 || res.status === 502 || res.status === 504) {
+    return `伺服器暫時沒回應（HTTP ${res.status}${code ? `，Cloudflare ${code}` : ""}），請稍等一下再按一次。`;
+  }
+  return `HTTP ${res.status}${code ? `（Cloudflare ${code}）` : ""}`;
+}
+
+/** 伺服器暫時性錯誤（太忙、逾時）：值得自動重試。 */
+export function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 async function call<T>(passcode: string, path: string, init: RequestInit = {}): Promise<T> {

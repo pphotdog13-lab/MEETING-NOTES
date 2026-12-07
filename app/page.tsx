@@ -25,7 +25,7 @@ import SpeakerNames, { speakerLabels } from "@/components/SpeakerNames";
 import TranscriptEditor from "@/components/TranscriptEditor";
 import { audioForDiarize, encodeWav, formatTimestamp, prepareAudio, staleBuildError } from "@/lib/audio-prep";
 import {
-  apiError,
+  apiError, isRetryableStatus,
   meetingsApi,
   type HomeserverConfig,
   type JobKind,
@@ -409,12 +409,19 @@ export default function Home() {
     form.append("context", context);
     form.append("vocab", notes);
     form.append("offset", String(startSeconds));
-    const res = await fetch("/api/transcribe", {
-      method: "POST",
-      headers: { "x-passcode": passcode },
-      body: form,
-      signal,
-    });
+    // Workers AI 偶爾會忙碌或逾時（502／503）：同一段自動重試，最多 3 次
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      res = await fetch("/api/transcribe", {
+        method: "POST",
+        headers: { "x-passcode": passcode },
+        body: form,
+        signal,
+      });
+      if (res.ok || !isRetryableStatus(res.status) || attempt >= 3) break;
+      await new Promise((r) => setTimeout(r, [2000, 5000, 10000][attempt]));
+      if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    }
     if (!res.ok) throw new Error(await apiError(res));
     const data = (await res.json()) as { text: string; segments: Segment[] };
     const lines =
@@ -564,12 +571,19 @@ export default function Home() {
     let lines: string[] = [];
     try {
       const body = await audioForDiarize(audio, sourceName);
-      const res = await fetch(`/api/diarize?language=${encodeURIComponent(language)}`, {
-        method: "POST",
-        headers: { "x-passcode": passcode, "content-type": body.type },
-        body,
-        signal: abort.signal,
-      });
+      const send = () =>
+        fetch(`/api/diarize?language=${encodeURIComponent(language)}`, {
+          method: "POST",
+          headers: { "x-passcode": passcode, "content-type": body.type },
+          body,
+          signal: abort.signal,
+        });
+      let res = await send();
+      if (!res.ok && isRetryableStatus(res.status)) {
+        // 暫時性錯誤：等一下再試一次
+        await new Promise((r) => setTimeout(r, 4000));
+        res = await send();
+      }
       if (!res.ok) throw new Error(await apiError(res));
       const data = (await res.json()) as {
         segments: { start: number; end: number; speaker: number | null; text: string }[];
