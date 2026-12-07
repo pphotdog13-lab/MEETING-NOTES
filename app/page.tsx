@@ -115,6 +115,16 @@ function download(filename: string, text: string, type = "text/markdown") {
   saveText(text, filename, type);
 }
 
+/** 在瀏覽器把音檔轉成 base64（用內建的 FileReader，很快），伺服器就不用花 CPU 編碼。 */
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+    reader.onerror = () => reject(reader.error ?? new Error("讀取音訊失敗"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function Home() {
   const [passcode, setPasscode] = useState("");
   const [language, setLanguage] = useState("zh");
@@ -404,7 +414,7 @@ export default function Home() {
     signal?: AbortSignal,
   ): Promise<{ lines: string[]; text: string }> {
     const form = new FormData();
-    form.append("audio", wav, "chunk.wav");
+    form.append("audio_b64", await blobToBase64(wav));
     form.append("language", language);
     form.append("context", context);
     form.append("vocab", notes);

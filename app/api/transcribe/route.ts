@@ -18,11 +18,22 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   const form = await request.formData();
+  // 新版瀏覽器直接送 base64（省下伺服器編碼的 CPU 時間；免費方案每次請求的 CPU 很少）；
+  // 舊版送 WAV 檔，這裡再編碼。
+  const b64Field = form.get("audio_b64");
   const audio = form.get("audio");
-  if (!(audio instanceof Blob) || audio.size === 0) {
+  let audioB64: string;
+  let audioBytes: number;
+  if (typeof b64Field === "string" && b64Field.length > 0) {
+    audioB64 = b64Field;
+    audioBytes = Math.floor((b64Field.length * 3) / 4);
+  } else if (audio instanceof Blob && audio.size > 0) {
+    audioB64 = toBase64(new Uint8Array(await audio.arrayBuffer()));
+    audioBytes = audio.size;
+  } else {
     return Response.json({ error: "沒有收到音訊" }, { status: 400 });
   }
-  if (audio.size > MAX_CHUNK_BYTES) {
+  if (audioBytes > MAX_CHUNK_BYTES) {
     return Response.json({ error: "單段音訊太大" }, { status: 413 });
   }
   const language = String(form.get("language") ?? "zh");
@@ -37,7 +48,7 @@ export async function POST(request: Request) {
   let result: Ai_Cf_Openai_Whisper_Large_V3_Turbo_Output;
   try {
     result = await env.AI.run(MODEL, {
-      audio: toBase64(new Uint8Array(await audio.arrayBuffer())),
+      audio: audioB64,
       task: "transcribe",
       ...(language === "auto" ? {} : { language }),
       vad_filter: true,
@@ -52,7 +63,7 @@ export async function POST(request: Request) {
   }
 
   // 16 kHz、16-bit、單聲道 WAV：每秒 32000 bytes（扣掉 44 bytes 檔頭）。
-  const duration = Math.max(0, (audio.size - 44) / 32000);
+  const duration = Math.max(0, (audioBytes - 44) / 32000);
   // 先清掉 Whisper 的幻覺（重複字、外語亂碼、和上一句相同），免得當成下一段的提示越錯越多
   const segments = cleanSegments(refineSegments({
     segments: (result.segments ?? []).map((s) => ({
